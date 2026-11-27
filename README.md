@@ -1,119 +1,426 @@
 # RhythmSync
 
-A local-first Windows desktop app for analysing, calibrating, and training rhythm-game play (Quaver 4K & 7K). It reads your replays and charts, rebuilds every judgement against Quaver's own record, helps dial in your offset, and suggests targeted practice — with no accounts, no telemetry, and no cloud uploads.
+**Understand how you play, figure out where you're struggling, and actually learn how to improve.**
 
-## Download & Install (Windows 10 / 11)
+RhythmSync is a free, open-source desktop application I've been developing for rhythm-game players who want to better understand their own performance, currently supporting Quaver 4K and 7K.
 
-No coding tools or setup commands required:
+I've always found it interesting how much information is hidden within rhythm-game replays. You might finish a song knowing you played badly, but understanding *why* you played badly is an entirely different problem.
 
-1. Open the [**Latest Release**](https://github.com/VocalOpal/RhythmSync/releases/latest) page and download **`RhythmSync_x.y.z_x64-setup.exe`**.
-2. **Double-click the `.exe` file** to install RhythmSync for your user account (no admin password needed).
-   > **Windows SmartScreen note:** Because RhythmSync is free, open-source software without a paid Microsoft signing certificate, Windows may show *"Windows protected your PC"*. Click **More info** → **Run anyway** to continue.
-3. **Launch RhythmSync** from your Start Menu or Desktop shortcut.
+Are you struggling with a particular pattern? Is one hand consistently weaker? Are you rushing notes when things get faster? Is your offset completely scuffed? Are you even improving?
 
-### 30-second first-time setup
-1. **Automatic Quaver detection:** RhythmSync automatically finds Quaver across your Steam libraries (including secondary drives). If you keep Quaver in a custom folder, click **Choose Quaver folder** on the Home screen.
-2. **Click _Sync Quaver_ once:** Imports and verifies your existing replays. After that, RhythmSync watches your Quaver folder and syncs new plays automatically while you play.
-3. **Follow the Home checklist:** Run a quick tap calibration test or open **Training** to see your personalised practice plan.
+That's essentially why RhythmSync exists.
 
-### Automatic updates
-When a new version is published on GitHub Releases, RhythmSync shows a banner at the top of the window with a one-click **Update & restart** button (all updates are cryptographically signed and verified before installing). You can also check manually or turn off automatic update checks anytime under **Settings → General → App updates**.
+It reads your actual replays and maps, reconstructs your performance, identifies recurring weaknesses, and builds personalised training plans that adapt as you improve. It can even create playlists within Quaver based on what you should be practising!
 
-### Privacy & uninstalling
-- Your plays, charts, calibration runs, and backups stay strictly on your PC in `%APPDATA%\com.rhythmsync.app\`.
-- No accounts, no analytics, and no replay uploads. Optional update checks read only the public release manifest from `VocalOpal/RhythmSync` on GitHub. (Launching Quaver checks local loopback `127.0.0.1:43596`, and clicking a curated technique guide explicitly opens an allowlisted YouTube URL in your browser.)
-- To uninstall, remove **RhythmSync** normally from Windows **Settings → Apps → Installed apps**.
+Everything runs locally on your computer.
 
----
+- No accounts
+- No subscriptions
+- No telemetry
+- No uploading your replays
+- No unnecessarily complicated setup
+- No pulling performance statistics out of thin air
 
-## Supported formats
-
-| Game | Status | Details |
-|---|---|---|
-| Quaver | Supported | `.qr` replays (versions None, 0.0.1, 0.0.2, 0.0.3) and `.qua` charts; 4K and 7K (coach/UI); Standard judgement windows; rate mods, Mirror, No LN and No Mines. Charts are found by MD5 in the Songs folder; `quaver.db` is read read-only for map offsets/difficulty, and optionally updated (only when Quaver is closed, inside a scoped transaction after a verified SQLite online backup) when you sync RhythmSync-managed playlists. |
-| osu! (mania/standard) | Planned | Not implemented. Will be enabled only once reconstruction is validated against osu!'s recorded results. |
-| Etterna / StepMania / FNF | Planned | Not implemented. |
-
-Quaver mods that change note layout or judging are imported but marked **Unsupported** and excluded from coaching: Randomize (with an active seed; seed `-1` is a no-op in Quaver), Inverse, Full LN, Strict, Chill, Co-op and No Miss.
-
-## What it does
-
-- **Library**: every play, including fails, with validation status, grade, robust spread and median error.
-- **Session analysis & Replay Studio**:
-  - recorded vs rebuilt judgements, timing summary (Politis–Romano stationary block bootstrap, MAD + Rousseeuw–Croux $S_n$, Vorberg–Wing lag-1 autocorrelation, Newey–West HAC drift);
-  - interactive note timeline, mistake stepper, keyboard section markers (`[ Start` / `End ]`), expected-vs-actual receptor highway, and section statistics;
-  - per-lane, per-hand, per-pattern, density-band, LN release, co-hold, and 10-second section breakdowns;
-  - exploratory lane & pattern insights require $n \ge 30$, 95% CI excluding zero, minimum practical effect size, and Benjamini–Hochberg FDR control ($q = 0.05$).
-- **Training & Adaptive Coach**:
-  - personal 8-skillset model, prequential walk-forward forecast audit, immutable prospective `plan_predictions`, and dynamic Quaver playlist generation (offline WAL-backed SQLite sync or live `.qpl` export);
-  - controlled diagnostic experiments (Mirror hand crossover, speed-rushing vs offset, rate isolation, matched recovery probe) using the 4-tier evidence hierarchy (`Verified measurement`, `Supported observation`, `Testable hypothesis`, `Insufficient evidence`);
-  - recurring weakness drills with `.qp` practice clip generation, rest timer, adaptive Challenge-Point rate guidance, and baseline/practice/retest/retention/transfer tracking.
-- **Progress**:
-  - "Then vs now" comparisons with difficulty context, same-chart/rate histories, sitting-by-sitting charts, skill frontiers, and read-only model validation proof;
-  - no invented composite skill score or global player percentiles.
-- **Calibration Lab & Devices**:
-  - leave-one-chart-out global offset suggestions, audio/moving-visual/AV tap tests (blind default), LFM chirp acoustic loopback, run repeatability, hardware profiles, and explicit timestamp-backed `quaver.cfg` updates.
-- **Backups**: one-click SQLite `VACUUM INTO` snapshots; restore stages via SQLite online backup, validates `integrity_check` and `foreign_key_check`, checks path containment and schema version, and saves a pre-restore safety copy.
-
-## Validation & test suite
-
-On the developer's Quaver install (26 Nov 2026): **68 replays, 61 verified, 7 approximate, 0 mismatches, 0 errors**.
-
-- **Verified**: reconstructed judgement counts, max combo, score, and accuracy (within 0.02 pp) match Quaver's recorded values.
-- **Approximate**: at most 2 judgements (or 0.5% of total judgements) differ, or judgement counts match while combo, score, or accuracy diverge slightly. Replay frames are stored in whole milliseconds, so presses on rate-scaled window boundaries can flip. These plays remain eligible with an approximate badge.
-- **Mismatch**: excluded from all coaching, training and progress.
-- Failed or quit plays are reconstructed up to the point the game stopped judging.
-
-Automated test suite:
-- **119 `rhythm-core` unit tests** covering pure-Rust YAML `.qua` parsing & resource limits (LZMA/YAML/notes/frames), mods, reconstruction edge cases, clip rebasing, statistics & permutation guards, patterns, session analysis & authoritative key-count hand grouping, calibration, skill modelling, partial-fail & overlap-weighted section diagnostics, CUSUM, controlled experiments (including completed recovery-probe evaluation), rolling clean NPS, planner, training, profile, and growth.
-- **9 `rhythm-core` integration tests**: 7 synthetic golden replay fixture tests + 2 predictive validation / playlist regression tests.
-- **33 `rhythmsync_lib` app tests**: SQLite v8 migrations & future-schema guard, import dedupe/recompute & DB generation race guard, WAV/MP3/Ogg-Vorbis slicing & zip-slip protection, clip cleanup isolation, WAL-safe `quaver.db` online backup & native playlist sync, Quaver config/FPS/settings queue, live prediction immutability, batched exercise evaluation, player-name collection, and backup restore validation.
-- **Frontend/DSP/UI tests** (`npm test`): LFM chirp loopback DSP, formatting/rate guidance, coaching synthesis, hand miss-rate/7K comparison, drift honesty, Library filter persistence & pagination, updater helper guards, and SSR smoke checks.
+Your data belongs to you, and I'd quite like to keep it that way :D
 
 ---
 
-## Building from source (Developers)
+## Getting started
 
-Built with Tauri 2: a pure Rust core (`crates/core`) handles parsing, reconstruction, statistics, skill modelling, diagnostics, experiments, and planning, with a React/TypeScript UI (`src/`). Zero UI or chart framework dependencies.
+### Downloading RhythmSync
 
-Prerequisites: Rust (stable), Node `22.18+` (for Vite 8 and unflagged TypeScript `npm test`; Node `20.19+` / `22.12+` works for building), and WebView2 (preinstalled on Windows 11).
+RhythmSync currently supports Windows 10 and 11.
 
-```sh
-npm install
-npm run app          # development build with hot reload (tauri dev)
-npm run tauri build  # release installer (NSIS) in target/release/bundle/nsis/
-```
+You don't need to install Rust, open a terminal, summon a software engineer or sacrifice your firstborn to get it working.
 
-Tests and checks:
+1. Head over to the **Latest Release** page.
+2. Download `RhythmSync_x.y.z_x64-setup.exe`.
+3. Run the installer.
+4. Open RhythmSync from your desktop or Start Menu.
 
-```sh
-cargo test --locked --workspace        # core unit + integration/fixture tests, app DB/import/playlist tests
-npx tsc --noEmit                       # UI type-check
-npm test                               # frontend DSP, formatting, coaching, updater & UI smoke tests
-npm run build                          # UI production build
-# Validate the parser against a real Quaver install (read only):
-cargo run -p rhythm-core --example validate_quaver -- "<path to Quaver>"
-```
+Windows might complain that the installer is unsigned because RhythmSync doesn't currently have a paid Windows code-signing certificate.
 
-### Publishing a new release (Maintainers)
+If you've downloaded it from the official RhythmSync GitHub repository and trust the installer, you can select **More info → Run anyway**.
 
-One-time GitHub repository setup: add your Tauri signing private key under **Settings → Secrets and variables → Actions** as `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if your key has a password).
+### Setting everything up
 
-To ship a new version that existing installs will auto-update to:
-1. Bump `"version"` in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml`.
-2. Commit and push a matching tag:
-   ```sh
-   git tag v0.2.0
-   git push origin master --tags
-   ```
-3. GitHub Actions (`.github/workflows/release.yml`) runs all tests, builds the signed Windows NSIS installer, generates `latest.json`, and publishes the GitHub Release automatically.
+This should realistically take around 30 seconds.
 
-## Known limitations
+RhythmSync will automatically look for Quaver across your Steam libraries, including those on secondary drives. If you've installed Quaver somewhere particularly questionable, you can manually select its folder from the Home screen.
 
-- Only Quaver is implemented (Windows-focused discovery, launcher, and system inspection).
-- Quaver health and fail timing are not simulated; early endings are inferred from recorded judgement counts and cannot definitively distinguish health failure from voluntary quits.
-- Tap tests include human anticipation (NMA) and software input timing; acoustic loopback measures browser output + air + microphone round trip. Display latency cannot be isolated in software alone.
-- Quaver replays do not embed audio offset; plays are tagged from settings snapshots captured at sync time.
-- SQLite backups (`backup_now`) snapshot `rhythmsync.db` only and do not bundle `originals/` (required to recompute derived data on a brand-new machine).
+Click **Sync Quaver** and let RhythmSync import and verify your existing plays.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the authoritative system map, schema v8 reference, and method notes, [docs/AUDIT_2026_11.md](docs/AUDIT_2026_11.md) for the comprehensive multi-agent audit and roadmap, [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines, and [LICENSE](LICENSE) / [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for licensing (MPL-2.0).
+That's pretty much it!
+
+RhythmSync will automatically pick up new replays while you're playing, so you don't need to repeatedly import everything yourself.
+
+I'd recommend doing a calibration test first, but you're also more than welcome to immediately investigate your questionable rhythm-game decisions in the Replay Studio.
+
+### Updating RhythmSync
+
+Whenever I publish a new version, RhythmSync will let you know directly within the application.
+
+Click **Update & restart** and it'll handle everything for you. Updates are cryptographically signed and verified before installation.
+
+You can also manually check for updates or disable automatic update checks entirely under **Settings → General → App updates**.
+
+---
+
+## What can RhythmSync actually do?
+
+### Replay Library
+
+Every play tells you something about how you're performing, including the absolutely disastrous ones.
+
+RhythmSync keeps track of your plays, grades, timing consistency, median timing errors and replay verification status.
+
+Failed and unfinished plays are included wherever they can be reliably reconstructed, because understanding why you failed a map can be considerably more useful than looking at another successful play.
+
+### Replay Studio
+
+This is where things get considerably more interesting.
+
+RhythmSync reconstructs your replay against the actual chart and lets you investigate your performance in much greater detail.
+
+You can explore:
+
+- Individual notes and mistakes
+- Early and late hits
+- Left-hand and right-hand performance
+- Individual lanes
+- Different note patterns
+- Note density and speed
+- Long-note releases
+- Overlapping holds
+- Timing drift and consistency
+- Specific sections of a song
+
+There's an interactive note timeline, a mistake-by-mistake navigator, an expected-versus-actual receptor highway, and the ability to isolate sections of a chart using keyboard markers.
+
+The idea is that you can investigate *where* everything went wrong and potentially understand *why*.
+
+### Adaptive Training & Coaching
+
+This is probably the part of RhythmSync I'm most excited about.
+
+RhythmSync builds a personalised model across eight different skillsets, using your actual performance and the structure of the maps you're playing.
+
+As you continue playing, it can identify recurring weaknesses, recommend exercises, generate practice playlists within Quaver and adapt its recommendations based on your results.
+
+It also supports controlled experiments to investigate things like:
+
+- Whether a particular hand is genuinely weaker
+- Whether certain patterns are causing your mistakes
+- Whether you're rushing notes at higher speeds
+- Whether an apparent timing problem might be related to your offset
+- Whether reducing a map's rate helps isolate a weakness
+- Whether your performance recovers after resting
+
+For example, RhythmSync can compare your performance on normal and mirrored versions of the same chart to investigate whether you're struggling with a particular hand or the layout of the pattern itself.
+
+It can also generate practice clips from specific sections of songs, meaning you can repeatedly practise the bit you're struggling with without having to replay the entire bloody song.
+
+Your training is tracked across baseline attempts, practice, retesting, retention and transfer to other maps.
+
+The long-term goal is for RhythmSync to continuously learn alongside you, so your training remains relevant as your abilities change.
+
+### Progress Tracking
+
+Getting better at rhythm games can be surprisingly difficult to quantify, especially when you're constantly moving towards harder maps.
+
+RhythmSync gives you:
+
+- Then-versus-now comparisons
+- Performance histories for the same chart and rate
+- Session-by-session progress
+- Difficulty-aware comparisons
+- Individual skill frontiers
+- Access to the evidence behind its own predictive model
+
+There are no made-up global percentiles or arbitrary composite skill scores pretending to summarise your entire ability as a player.
+
+### Calibration Lab
+
+Ah yes, offsets. The collective enemy of rhythm-game players everywhere.
+
+RhythmSync includes a dedicated calibration system designed to help you investigate timing discrepancies without blindly changing your offset every five minutes.
+
+It supports audio, moving-visual and combined audiovisual tap tests, acoustic loopback measurements, hardware profiles, repeatability checks and replay-derived global offset suggestions.
+
+Calibration tests are blind by default to reduce the influence of knowing your current results.
+
+You can also explicitly apply recommended offset changes to your Quaver configuration, with timestamp-backed updates.
+
+There are limitations to what software can measure, particularly when it comes to separating human anticipation, input latency, audio latency and display latency. RhythmSync tries to make those limitations clear rather than giving you a suspiciously precise answer it can't actually justify.
+
+---
+
+## How does RhythmSync know what it's telling me is true?
+
+This is something I care quite a lot about.
+
+I don't want RhythmSync to confidently tell someone they have a particular weakness because they happened to miss three notes in a song.
+
+The application uses four levels of evidence:
+
+| Evidence | Meaning |
+|---|---|
+| **Verified measurement** | Something that can be directly measured and validated |
+| **Supported observation** | A recurring finding with sufficient supporting evidence |
+| **Testable hypothesis** | A potential explanation that needs further investigation |
+| **Insufficient evidence** | RhythmSync doesn't currently know enough to reach a conclusion |
+
+Its coaching system uses an experimental learning loop:
+
+**Observe → Hypothesise → Experiment → Validate → Adapt**
+
+Predictions are recorded prospectively and evaluated against future plays using walk-forward validation. This allows the system's predictive performance to be investigated without retrospectively changing what it originally predicted.
+
+If RhythmSync doesn't have enough information to reach a reliable conclusion, it should be perfectly comfortable telling you that.
+
+### For the statistics enjoyers
+
+RhythmSync's analytical systems currently include:
+
+- Politis–Romano stationary block bootstrapping
+- Median absolute deviation (MAD)
+- Rousseeuw–Croux Sₙ robust dispersion estimation
+- Vorberg–Wing lag-1 autocorrelation
+- Newey–West HAC drift estimation
+- CUSUM change detection
+- Leave-one-chart-out calibration analysis
+- Adaptive Challenge-Point rate guidance
+- Prequential walk-forward predictive validation
+
+Exploratory lane and pattern findings require at least 30 observations, a 95% confidence interval excluding zero, a minimum practical effect size and Benjamini–Hochberg false discovery rate control at q = 0.05.
+
+Yes, there is quite a lot going on underneath the UI.
+
+---
+
+## Supported games
+
+Quaver is currently the primary focus of RhythmSync, although I'd love to expand support to other rhythm games over time.
+
+| Game | Status |
+|---|---|
+| Quaver 4K | Supported |
+| Quaver 7K | Supported |
+| osu!mania | Planned |
+| osu!standard | Planned |
+| Etterna | Planned |
+| StepMania | Planned |
+| Friday Night Funkin' | Planned |
+
+Additional games will only be enabled once their replay reconstruction can be reliably validated against their own recorded results.
+
+### Quaver compatibility
+
+Currently supported:
+
+- `.qr` replay versions: None, 0.0.1, 0.0.2 and 0.0.3
+- `.qua` chart files
+- Standard judgement windows
+- Rate modifications
+- Mirror
+- No LN
+- No Mines
+
+The following modifiers can be imported but are currently excluded from coaching due to unsupported changes in layout or judging:
+
+- Randomize with an active seed (seed -1 is a no-op)
+- Inverse
+- Full LN
+- Strict
+- Chill
+- Co-op
+- No Miss
+
+Charts are identified using their MD5 hashes. Quaver's database is read in read-only mode for map offsets and difficulty information.
+
+RhythmSync can optionally synchronise its managed playlists directly into Quaver's database while Quaver is closed, using verified backups and scoped SQLite transactions with WAL-safe handling. Live playlist export is also supported through `.qpl` files.
+
+---
+
+## Replay verification
+
+RhythmSync compares its reconstructed results against Quaver's original recorded results.
+
+Here's how it performed against my own Quaver installation on 26 November 2026:
+
+| Result | Replays |
+|---|---:|
+| Total replays tested | 68 |
+| Verified | 61 |
+| Approximate | 7 |
+| Mismatches | 0 |
+| Errors | 0 |
+
+### What do these results mean?
+
+**Verified:** Judgement counts, maximum combo, score and accuracy match Quaver's recorded results, with an accuracy tolerance of 0.02 percentage points.
+
+**Approximate:** A maximum of two judgements or 0.5% of total judgements differ, or there are minor discrepancies in combo, score or accuracy despite matching judgement counts.
+
+Quaver stores replay frames in whole milliseconds, which means inputs sitting directly on rate-scaled judgement boundaries can occasionally be classified differently. These replays remain eligible for analysis, with their approximate status clearly indicated.
+
+**Mismatch:** The reconstructed results couldn't be sufficiently validated. These plays are excluded from coaching, training and progress analysis.
+
+Failed or voluntarily abandoned plays are reconstructed up to the point where Quaver stopped judging notes.
+
+---
+
+## Privacy & your data
+
+I have absolutely no interest in collecting your rhythm-game data.
+
+Your replays, charts, calibration results and backups are stored locally in:
+
+`%APPDATA%\com.rhythmsync.app\`
+
+Optional update checks retrieve the public release manifest from the VocalOpal/RhythmSync GitHub repository.
+
+Launching Quaver checks the local loopback address `127.0.0.1:43596`, and opening a curated technique guide takes you to an explicitly allowlisted YouTube URL in your browser.
+
+There are no accounts, analytics systems or replay uploads.
+
+### Backups
+
+RhythmSync includes one-click database backups using SQLite's `VACUUM INTO`.
+
+Restoring a backup includes integrity checks, foreign-key validation, schema compatibility checks, path containment checks and a safety backup of your existing database before anything is replaced.
+
+### Uninstalling
+
+If you decide RhythmSync isn't for you, that's completely fine!
+
+You can uninstall it normally through **Windows Settings → Apps → Installed apps**.
+
+---
+
+## For developers
+
+RhythmSync is built using Tauri 2, with a pure Rust analytical core and a React/TypeScript frontend.
+
+The intention is to keep the application maintainable, modular, independently testable and reasonably straightforward for other developers to contribute to over time.
+
+The Rust core handles chart parsing, replay reconstruction, statistics, skill modelling, diagnostics, experiments and training recommendations.
+
+The frontend handles presentation and interaction without depending on external UI component or chart frameworks.
+
+### Automated testing
+
+The current test suite includes:
+
+**119 Rust core unit tests**
+
+Covering chart parsing, resource limits for LZMA/YAML/notes/frames, modifier handling, reconstruction edge cases, practice clip rebasing, statistical methods, permutation guards, pattern analysis, session analysis, hand grouping, calibration, skill modelling, partial-fail analysis, overlap-weighted section diagnostics, CUSUM, controlled experiments, recovery-probe evaluation, rolling clean NPS, planning, training, profiles and growth.
+
+**9 Rust core integration tests**
+
+Including seven synthetic golden replay fixture tests and two predictive-validation and playlist regression tests.
+
+**33 application tests**
+
+Covering SQLite v8 migrations, future-schema protection, import deduplication and recomputation, database generation race protection, WAV/MP3/Ogg-Vorbis slicing, zip-slip protection, practice clip cleanup isolation, WAL-safe Quaver database backups, native playlist synchronisation, configuration and FPS settings, queued settings changes, prediction immutability, batched exercise evaluation, player-name collection and backup restoration.
+
+**Additional frontend, DSP and UI tests**
+
+Covering acoustic loopback processing, formatting, rate guidance, coaching synthesis, hand-performance comparisons, 7K analysis, timing drift interpretation, persistent Library filters, pagination, updater safeguards and SSR smoke checks.
+
+### Building from source
+
+You'll need:
+
+- Rust (stable)
+- Node.js 22.18 or newer for the full development and testing environment
+- WebView2
+
+Node 20.19+ or 22.12+ can also be used for building with Vite 8.
+
+Install dependencies:
+
+`npm install`
+
+Run the development application with hot reload:
+
+`npm run app`
+
+Build the Windows NSIS release installer:
+
+`npm run tauri build`
+
+The resulting installer can be found under `target/release/bundle/nsis/`.
+
+### Running tests
+
+`cargo test --locked --workspace`
+
+`npx tsc --noEmit`
+
+`npm test`
+
+`npm run build`
+
+You can also validate replay reconstruction against your own Quaver installation without modifying it:
+
+`cargo run -p rhythm-core --example validate_quaver -- "<path to Quaver>"`
+
+### Publishing a release
+
+Maintainers will need to configure `TAURI_SIGNING_PRIVATE_KEY` in GitHub Actions secrets, alongside `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if the signing key is password-protected.
+
+To publish a new release:
+
+1. Update the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
+2. Commit the changes.
+3. Create a matching version tag.
+4. Push the commit and tags.
+
+For example:
+
+`git tag v0.2.0`
+
+`git push origin master --tags`
+
+GitHub Actions will handle testing, building the Windows installer, signing the update, generating `latest.json` and publishing the release.
+
+---
+
+## Current limitations
+
+RhythmSync is still actively being developed, and there are things it currently can't do.
+
+I'd rather be transparent about those limitations than pretend everything is magically solved.
+
+- Only Quaver is currently implemented, with Windows-focused game discovery, launching and system inspection.
+- Quaver's health system and exact failure timing aren't simulated. Early endings are inferred from recorded judgements, so voluntary quits and health failures cannot always be distinguished.
+- Tap tests are influenced by human anticipation and software input timing.
+- Acoustic loopback measures the combined browser output, air and microphone round trip.
+- Display latency cannot be independently isolated through software alone.
+- Quaver replays don't contain their original audio offset. RhythmSync associates plays with settings snapshots captured during synchronisation.
+- Database backups currently contain `rhythmsync.db` but do not include the `originals/` directory required to recompute derived data on a completely new machine.
+
+### Further documentation
+
+- `docs/ARCHITECTURE.md` — System architecture, schema v8 and analytical methodology
+- `docs/AUDIT_2026_11.md` — Multi-agent codebase audit and development roadmap
+- `CONTRIBUTING.md` — Contribution guidelines
+- `LICENSE` — MPL-2.0 licensing
+- `THIRD_PARTY_NOTICES.md` — Third-party licensing information
+
+---
+
+## A little note from me
+
+I want RhythmSync to become something that genuinely helps people enjoy learning rhythm games.
+
+There's something incredibly satisfying about understanding a weakness you've been struggling with, practising it, and eventually returning to a map that previously felt impossible.
+
+I want to make that process a little easier to understand, a little less frustrating and considerably more personalised.
+
+There's still A LOT I'd like to do with this project, particularly around adaptive learning, additional game support and understanding the complexities of individual players.
+
+If you have suggestions, find something questionable, discover a bug or think there's a better way of approaching something, please feel free to open an issue or contribute.
+
+And most importantly, enjoy playing your silly little rhythm games :D
