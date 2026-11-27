@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update
+
+      - name: Select stable Rust
+        run: rustup default stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run automated verification gates
+        run: |
+          npm test
+          npm run build
+          cargo test --locked --workspace
+
+      - name: Build signed Windows installer and publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: 'RhythmSync __VERSION__'
+          releaseBody: |
+            ## How to install (Windows 10 / 11)
+            1. Download **`RhythmSync___VERSION___x64-setup.exe`** below.
+            2. Double-click the installer — no administrator password or extra tools needed.
+            3. If Windows shows *"Windows protected your PC"* (normal for unsigned open-source apps), click **More info** → **Run anyway**.
+            4. Open **RhythmSync** — it finds your Steam Quaver folder automatically, then click **Sync Quaver** once to import your plays.
+
+            Already installed? Open RhythmSync and click **Update & restart** (or **Settings → Check for updates**).
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          args: --config src-tauri/tauri.release.conf.json

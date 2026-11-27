@@ -1,0 +1,14 @@
+/target
+/node_modules
+/dist
+/skins/
+*.log
+.env
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.qr
+!crates/core/tests/fixtures/quaver/*.qr
