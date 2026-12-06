@@ -15,6 +15,9 @@ import {
   summarizePopulations,
 } from "../src/lib/coach.ts";
 import { HAND_SAFETY_NOTE, VIDEO_GUIDES } from "../src/lib/guides.ts";
+import { arrangePicks, patternOptions } from "../src/lib/picks.ts";
+import { PAGE_HELP, TOUR_STEPS } from "../src/lib/help.ts";
+import type { PlannedItem } from "../src/lib/api.ts";
 import { DEFAULT_VIEW, PAGE_LABELS, PAGE_SUBVIEWS } from "../src/lib/navigation.ts";
 import { formatUpdateError, shouldAutoCheckUpdates, summarizeReleaseNotes } from "../src/lib/updater.ts";
 
@@ -216,6 +219,55 @@ describe("UI safety copy, coaching synthesis, and SSR component smoke checks", (
     assert.equal(pop.noteHeads, 1954);
     assert.equal(pop.misses, 10);
     assert.equal(pop.recordedTotal, 1964);
+  });
+
+  it("blames the map, not the offset, when only this chart is off from the player's usual timing", () => {
+    const mapOff = {
+      player_median_ms: -2,
+      n_charts: 12,
+      chart_median_ms: -38,
+      chart_plays: 3,
+      chart_vs_player_ms: -36,
+      verdict: "map" as const,
+      suggested_local_offset_ms: -36,
+    };
+    const finding = buildMainFinding(samplePlay, sampleAnalysis, mapOff);
+    assert.doesNotMatch(finding.headlineEmphasis, /too early/i);
+    assert.match(`${finding.headlinePrefix}${finding.headlineEmphasis}`, /map|chart/i);
+    assert.notEqual(finding.primaryAction, "calibration");
+    assert.match(finding.causeNote ?? "", /local offset/i);
+    assert.match(finding.causeNote ?? "", /-36/);
+    const steps = buildNextSteps(samplePlay, sampleAnalysis, sampleAnalysis.sections[0], 1, mapOff);
+    assert.ok(!steps.some((s) => s.action === "calibration"));
+
+    // When every chart is early, the global offset finding stays.
+    const everywhere = { ...mapOff, player_median_ms: -37, chart_vs_player_ms: -1, verdict: "player" as const, suggested_local_offset_ms: null };
+    const global = buildMainFinding(samplePlay, sampleAnalysis, everywhere);
+    assert.match(global.headlineEmphasis, /too early/i);
+    assert.equal(global.primaryAction, "calibration");
+    assert.match(global.body, /12 other charts/);
+  });
+
+  it("sorts and filters playlist picks by ease and pattern without losing the plan order", () => {
+    const pick = (md5: string, acc: number, tags: string[]) => ({ md5, predicted_acc: acc, p_clear: acc / 100, pattern_tags: tags }) as PlannedItem;
+    const items = [pick("a", 93, ["Jacks"]), pick("b", 97, ["Streams", "Jacks"]), pick("c", 90, ["Streams"]), pick("d", 95, ["Tech"])];
+    assert.deepEqual(arrangePicks(items, "recommended").map((i) => i.md5), ["a", "b", "c", "d"]);
+    assert.deepEqual(arrangePicks(items, "easiest").map((i) => i.md5), ["b", "d", "a", "c"]);
+    assert.deepEqual(arrangePicks(items, "hardest").map((i) => i.md5), ["c", "a", "d", "b"]);
+    assert.deepEqual(patternOptions(items), ["Jacks", "Streams", "Tech"]);
+    assert.deepEqual(arrangePicks(items, "recommended", "Jacks").map((i) => i.md5), ["a", "b"]);
+    // Grouped by main pattern; groups ordered by how common the tag is, plan order inside.
+    assert.deepEqual(arrangePicks(items, "pattern").map((i) => i.md5), ["a", "b", "c", "d"]);
+    assert.deepEqual(items.map((i) => i.md5), ["a", "b", "c", "d"], "input is not mutated");
+  });
+
+  it("has help for every area and a tour whose steps point at real views", () => {
+    for (const page of Object.keys(PAGE_LABELS) as (keyof typeof PAGE_HELP)[]) {
+      assert.ok(PAGE_HELP[page]?.sections.length, `missing help for ${page}`);
+    }
+    for (const step of TOUR_STEPS) {
+      if (step.view) assert.ok(PAGE_SUBVIEWS[step.page].some((v) => v.id === step.view), `${step.page}/${step.view}`);
+    }
   });
 
   it("computes accurate section range stats for Replay Studio", () => {

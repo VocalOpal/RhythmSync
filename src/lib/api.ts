@@ -161,6 +161,18 @@ export interface SessionDetail {
   pattern_rules: { bit: number; key: string; label: string; rule: string; tier?: "core" | "advanced"; category?: string }[];
   prediction_comparison?: PlayPredictionComparison | null;
   quaver_timing?: QuaverTimingConfig | null;
+  timing_baseline?: TimingBaseline | null;
+}
+
+/** This chart's timing vs the player's usual timing on other charts (same offset, no per-map offsets). */
+export interface TimingBaseline {
+  player_median_ms: number;
+  n_charts: number;
+  chart_median_ms: number;
+  chart_plays: number;
+  chart_vs_player_ms: number;
+  verdict: "map" | "player" | "neutral";
+  suggested_local_offset_ms: number | null;
 }
 
 export interface ImportReport {
@@ -291,6 +303,10 @@ export interface OffsetRecommendation {
   n_charts: number; n_hits: number; estimate: Interval | null; per_chart: { chart_id: number; label: string; n: number; median: number }[];
   held_out_before: number | null; held_out_after: number | null; sign_agreement: number | null; recommended_change_ms: number | null;
   current_offset_ms: number | null; recommended_offset_ms: number | null; reasons: string[]; caveats: string[];
+  /** Robust spread of chart medians: how much map timing varies between charts. */
+  map_spread_ms?: number | null;
+  /** Charts far from the rest; most likely mapped early/late, so not an offset problem. */
+  off_mapped_charts?: { chart_id: number; label: string; n: number; median: number }[];
 }
 
 export interface AppInfo {

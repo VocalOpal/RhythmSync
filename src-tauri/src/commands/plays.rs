@@ -328,6 +328,44 @@ pub struct SessionResponse {
     pattern_rules: Vec<Value>,
     prediction_comparison: Option<coach::PlayPredictionComparison>,
     quaver_timing: Option<Value>,
+    timing_baseline: Option<rhythm_core::calibration::TimingBaseline>,
+}
+
+/// This chart's timing vs the player's usual timing on other charts, under the same game offset
+/// and with no per-map offsets, so a map that is simply timed early/late is not blamed on the player.
+fn load_timing_baseline(s: &Store, play_id: i64) -> Option<rhythm_core::calibration::TimingBaseline> {
+    let (game, chart_id, offset, local, rate): (String, i64, Option<i64>, i64, f64) = s
+        .conn
+        .query_row(
+            "SELECT p.game, p.chart_id, p.game_offset_ms, COALESCE(p.chart_local_offset_ms, c.local_offset_ms, 0), p.rate
+             FROM plays p JOIN charts c ON c.id = p.chart_id WHERE p.id = ?1",
+            [play_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .ok()?;
+    let mut st = s
+        .conn
+        .prepare_cached(
+            "SELECT p.chart_id, d.head_median, COALESCE(p.chart_local_offset_ms, c.local_offset_ms, 0),
+                    COALESCE(p.chart_online_offset_ms, c.online_offset_ms, 0)
+             FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
+             WHERE p.game = ?1 AND p.game_offset_ms IS ?2 AND p.status IN ('verified','approximate')
+               AND c.is_practice = 0 AND d.head_median IS NOT NULL
+             ORDER BY p.played_at DESC LIMIT 600",
+        )
+        .ok()?;
+    let rows: Vec<(i64, f64, i64, i64)> = st
+        .query_map(params![game, offset], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .ok()?
+        .flatten()
+        .collect();
+    let others: Vec<(i64, f64)> = rows
+        .iter()
+        .filter(|(c, _, lo, on)| *c != chart_id && *lo == 0 && *on == 0)
+        .map(|(c, m, _, _)| (*c, *m))
+        .collect();
+    let own: Vec<f64> = rows.iter().filter(|(c, _, lo, _)| *c == chart_id && *lo == local).map(|(_, m, _, _)| *m).collect();
+    rhythm_core::calibration::timing_baseline(&others, &own, rate, local)
 }
 
 fn raw_json_or_null(s: String) -> Box<serde_json::value::RawValue> {
@@ -380,6 +418,7 @@ pub async fn get_session(state: State<'_, AppState>, id: i64) -> R<SessionRespon
             .filter(|l: &String| !l.trim().is_empty());
         let qdir = quaver_dir(&s);
         let comparison_snapshot = coach::load_play_comparison_snapshot(&s, id);
+        let timing_baseline = load_timing_baseline(&s, id);
         drop(s);
 
         let (validation, analysis, events, version) = match derived {
@@ -433,6 +472,7 @@ pub async fn get_session(state: State<'_, AppState>, id: i64) -> R<SessionRespon
                 .collect(),
             prediction_comparison,
             quaver_timing,
+            timing_baseline,
         })
     })
     .await

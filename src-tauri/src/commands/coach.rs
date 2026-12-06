@@ -1213,6 +1213,7 @@ struct CoachSnapshot {
     weakness_plays: Vec<PlayRecord>,
     managed_playlists: Vec<ManagedPlaylistState>,
     auto_sync_playlists: bool,
+    recently_skipped: HashMap<String, u32>,
 }
 
 struct ComputedCoachPlan {
@@ -1240,7 +1241,24 @@ fn load_coach_snapshot(s: &Store, req: &TrainingCoachRequest) -> R<CoachSnapshot
         weakness_plays: load_weakness_plays(s, key_count),
         managed_playlists: load_managed_playlists(&s.conn),
         auto_sync_playlists: db::get_setting(&s.conn, "auto_sync_playlists").as_deref() == Some("1"),
+        recently_skipped: load_recently_skipped(&s.conn, key_count, now_ms()),
     })
+}
+
+/// Charts recommended in the last few days that were never played (one row per ~12 h plan),
+/// so the planner can rotate them out instead of serving the same list every day.
+fn load_recently_skipped(conn: &rusqlite::Connection, key_count: u8, now: i64) -> HashMap<String, u32> {
+    const WINDOW_MS: i64 = 4 * 86_400_000;
+    let Ok(mut st) = conn.prepare(
+        "SELECT LOWER(md5), COUNT(*) FROM plan_predictions
+         WHERE key_count = ?1 AND matched_play_id IS NULL AND created_at >= ?2
+         GROUP BY LOWER(md5)",
+    ) else {
+        return HashMap::new();
+    };
+    st.query_map(params![key_count, now - WINDOW_MS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .map(|rows| rows.flatten().map(|(m, n)| (m, n.clamp(0, u32::MAX as i64) as u32)).collect())
+        .unwrap_or_default()
 }
 
 fn compute_coach_plan(snapshot: CoachSnapshot, req: &TrainingCoachRequest, now: i64) -> ComputedCoachPlan {
@@ -1252,6 +1270,7 @@ fn compute_coach_plan(snapshot: CoachSnapshot, req: &TrainingCoachRequest, now: 
         weakness_plays,
         managed_playlists,
         auto_sync_playlists,
+        recently_skipped,
     } = snapshot;
     let (model, audit_points) = skill_model::build_skill_model_with_audit(&obs, key_count, req.target_acc, now);
     let fatigue = detect_in_session_fatigue(&obs, &audit_points, now);
@@ -1313,12 +1332,14 @@ fn compute_coach_plan(snapshot: CoachSnapshot, req: &TrainingCoachRequest, now: 
         push_bias: req.push_bias.unwrap_or(0.0).clamp(-1.0, 1.0),
         playlist_size: req.playlist_size.unwrap_or(10).clamp(4, 25),
         include_rate_push: req.include_rate_push.unwrap_or(true),
-        seed: req.seed.unwrap_or(1),
+        // A fresh seed each day so near-ties rotate; "Swap picks" passes its own.
+        seed: req.seed.unwrap_or((now / 86_400_000) as u64),
         now_ms: now,
         in_session_fatigue: fatigue,
         enabled_slots: None,
         experiment_md5s,
         suppressed_weakness_keys,
+        recently_skipped,
     };
     let plan = planner::plan_all_playlists(&model, &candidates, &weaknesses, &cfg);
     ComputedCoachPlan {

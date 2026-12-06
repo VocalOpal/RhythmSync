@@ -287,6 +287,13 @@ export function OffsetPanel() {
               <div className="faint small" style={{ marginBottom: 10 }}>Typical timing error across charts (− = early). Dot = median of chart medians, bar = 95% CI.</div>
               {r.reasons.map((x, i) => <p key={i} className="small" style={{ margin: "0 0 6px" }}>{x}</p>)}
               {r.caveats.length > 0 && <div className="callout small" style={{ marginTop: 8 }}>{r.caveats.map((x, i) => <div key={i}>{x}</div>)}</div>}
+              {(r.off_mapped_charts?.length ?? 0) > 0 && (
+                <div className="small" style={{ marginTop: 10 }}>
+                  <strong>Probably mapped off, not you:</strong>{" "}
+                  {r.off_mapped_charts!.map((c) => `${c.label} (${fmtMs(c.median)})`).join(" · ")}. These don't move the recommendation;
+                  use the per-map local offsets below if they bother you.
+                </div>
+              )}
             </div>
           )}
 

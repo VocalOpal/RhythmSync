@@ -36,6 +36,7 @@ import {
 import { fmtCi, fmtDate, fmtDateTime, fmtNum, fmtTime, suggestNextRate } from "../lib/format";
 import { guidesForDrill, HAND_SAFETY_NOTE, VIDEO_GUIDES, type GuideCategory, type VideoGuide } from "../lib/guides";
 import { describeReport } from "../lib/importing";
+import { arrangePicks, loadPickSort, PICK_SORTS, patternOptions, savePickSort, type PickSort } from "../lib/picks";
 
 /** Play a soft, non-startling chime when a rest timer finishes. */
 function playRestDoneChime() {
@@ -143,8 +144,15 @@ export function Training() {
   const [keyCount, setKeyCount] = useState<number | undefined>(undefined);
   const [pushBias, setPushBias] = useState<number>(0);
   const [targetAccOverride, setTargetAccOverride] = useState<number | null>(null);
-  const [seed, setSeed] = useState<number>(1);
+  // undefined = the backend's daily seed, so picks rotate day to day; "Swap picks" re-rolls.
+  const [seed, setSeed] = useState<number | undefined>(undefined);
   const [activeSlot, setActiveSlot] = useState<PlaylistSlotKey>("todays_session");
+  const [pickSort, setPickSortState] = useState<PickSort>(loadPickSort);
+  const [pickPattern, setPickPattern] = useState<string | null>(null);
+  const setPickSort = (sort: PickSort) => {
+    setPickSortState(sort);
+    savePickSort(sort);
+  };
   const [drillTab, setDrillTab] = useState<"active" | "suggested" | "history">("active");
   const playlistBanner = useRef<HTMLElement>(null);
 
@@ -447,7 +455,13 @@ export function Training() {
                 </div>
                 {(() => {
                   const todayPl = coach.plan.playlists.find((p) => p.slot === "todays_session");
-                  const items = todayPl?.items ?? [];
+                  const allItems = todayPl?.items ?? [];
+                  const patterns = patternOptions(allItems);
+                  const pattern = pickPattern && patterns.includes(pickPattern) ? pickPattern : null;
+                  const items = arrangePicks(allItems, pickSort, pattern);
+                  const controls = allItems.length > 1 && (
+                    <PickControls sort={pickSort} onSort={setPickSort} patterns={patterns} pattern={pattern} onPattern={setPickPattern} />
+                  );
                   if (coach.catalog_count === 0) {
                     return (
                       <Empty title="Song catalog not indexed yet" compact>
@@ -458,12 +472,14 @@ export function Training() {
                       </Empty>
                     );
                   }
-                  if (items.length === 0) {
+                  if (allItems.length === 0) {
                     return <p className="muted small">No matching charts for Today's picks right now. Try adjusting intensity in Playlists.</p>;
                   }
                   return (
+                    <>
+                    {controls}
                     <div className="clean-list">
-                      {items.slice(0, 6).map((item) => {
+                      {items.slice(0, pattern ? items.length : 6).map((item) => {
                         const diffText = fmtDiff(item.game_difficulty);
                         return (
                           <div key={item.md5} className="today-track-row">
@@ -495,6 +511,7 @@ export function Training() {
                         );
                       })}
                     </div>
+                    </>
                   );
                 })()}
               </section>
@@ -533,7 +550,11 @@ export function Training() {
             setPushBias={setPushBias}
             targetAccOverride={targetAccOverride}
             setTargetAccOverride={setTargetAccOverride}
-            onShuffle={() => setSeed((s) => s + 1)}
+            onShuffle={() => setSeed((s) => (s ?? Math.floor(Date.now() / 86_400_000)) + 1)}
+            pickSort={pickSort}
+            setPickSort={setPickSort}
+            pickPattern={pickPattern}
+            setPickPattern={setPickPattern}
             seed={seed}
             loading={coachLoad.loading}
             reload={coachLoad.reload}
@@ -687,6 +708,10 @@ function PlaylistsWorkspace({
   setTargetAccOverride,
   onShuffle,
   seed,
+  pickSort,
+  setPickSort,
+  pickPattern,
+  setPickPattern,
   loading,
   reload,
   bannerRef,
@@ -700,7 +725,11 @@ function PlaylistsWorkspace({
   targetAccOverride: number | null;
   setTargetAccOverride: (t: number | null) => void;
   onShuffle: () => void;
-  seed: number;
+  seed: number | undefined;
+  pickSort: PickSort;
+  setPickSort: (sort: PickSort) => void;
+  pickPattern: string | null;
+  setPickPattern: (pattern: string | null) => void;
   loading: boolean;
   reload: () => void;
   bannerRef: Ref<HTMLElement>;
@@ -715,7 +744,10 @@ function PlaylistsWorkspace({
 
   const playlists = coach.plan.playlists;
   const currentPl = playlists.find((p) => p.slot === activeSlot) ?? playlists[0] ?? null;
-  const items = currentPl?.items ?? [];
+  const allItems = currentPl?.items ?? [];
+  const patterns = patternOptions(allItems);
+  const pattern = pickPattern && patterns.includes(pickPattern) ? pickPattern : null;
+  const items = arrangePicks(allItems, pickSort, pattern);
   const selectedItem = items.find((i) => i.md5 === selectedMd5) ?? items[0] ?? null;
   const isExperiment = currentPl?.slot === "experiments";
   const experimentTargets = isExperiment
@@ -924,6 +956,9 @@ function PlaylistsWorkspace({
       ) : currentPl ? (
         <>
           <PlaylistBanner playlist={currentPl} bannerRef={bannerRef} />
+          {allItems.length > 1 && (
+            <PickControls sort={pickSort} onSort={setPickSort} patterns={patterns} pattern={pattern} onPattern={setPickPattern} />
+          )}
 
           <div className="master-detail">
             {/* Master Song List */}
@@ -1015,6 +1050,45 @@ function PlaylistsWorkspace({
         </>
       ) : (
         <div className="callout small">Enable a playlist slot in the playlist menu to view recommendations.</div>
+      )}
+    </div>
+  );
+}
+
+function PickControls({
+  sort,
+  onSort,
+  patterns,
+  pattern,
+  onPattern,
+}: {
+  sort: PickSort;
+  onSort: (sort: PickSort) => void;
+  patterns: string[];
+  pattern: string | null;
+  onPattern: (pattern: string | null) => void;
+}) {
+  return (
+    <div className="pick-controls" role="group" aria-label="Sort and filter picks">
+      <div className="seg" role="group" aria-label="Sort picks">
+        {PICK_SORTS.map((opt) => (
+          <button key={opt.value} type="button" className={sort === opt.value ? "on" : ""} title={opt.title} aria-pressed={sort === opt.value} onClick={() => onSort(opt.value)}>
+            {opt.label}
+          </button>
+        ))}
+      </div>
+      {patterns.length > 1 && (
+        <select
+          className="input"
+          value={pattern ?? ""}
+          onChange={(e) => onPattern(e.target.value || null)}
+          aria-label="Show only one pattern type"
+        >
+          <option value="">All patterns</option>
+          {patterns.map((p) => (
+            <option key={p} value={p}>{p}</option>
+          ))}
+        </select>
       )}
     </div>
   );

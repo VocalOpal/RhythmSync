@@ -18,6 +18,7 @@ import {
   ITarget,
   ITraining,
 } from "./components/Icons";
+import { HelpDialog, TourCard } from "./components/Help";
 import { StudioArcade } from "./components/StudioArcade";
 import {
   DEFAULT_VIEW,
@@ -34,6 +35,7 @@ import {
   type SessionTab,
 } from "./components/ui";
 import { api, type PlaySummary } from "./lib/api";
+import { markTourDone, TOUR_STEPS, tourDone } from "./lib/help";
 import { RELEASES_LATEST_URL, useAppUpdater } from "./lib/updater";
 import { Calibration } from "./pages/Calibration";
 import { Devices } from "./pages/Devices";
@@ -86,6 +88,7 @@ function TitleBar({
   syncProgress,
   onSelectSubView,
   onOpenPalette,
+  onOpenHelp,
 }: {
   collapsed: boolean;
   onToggleSidebar: () => void;
@@ -95,6 +98,7 @@ function TitleBar({
   syncProgress: string | null;
   onSelectSubView: (view: AnyView) => void;
   onOpenPalette: () => void;
+  onOpenHelp: () => void;
 }) {
   const safeWin = () => {
     try {
@@ -166,6 +170,9 @@ function TitleBar({
           <span>Jump or search…</span>
           <span className="kbd">Ctrl+K</span>
         </button>
+        <button type="button" className="tb-help-btn" onClick={onOpenHelp} aria-label="Help for this page (F1)" title="Help for this page (F1)">
+          ?
+        </button>
       </div>
 
       <button type="button" className="tb-win" aria-label="Minimise" onClick={() => safeWin()?.minimize()}><IMin /></button>
@@ -198,6 +205,9 @@ export default function App() {
   });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [arcadeOpen, setArcadeOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  // First launch walks through the main areas once; the ? button reopens it.
+  const [tourIndex, setTourIndex] = useState<number | null>(() => (tourDone() ? null : 0));
   const [libraryState, setLibraryState] = useState<LibraryViewState>(INITIAL_LIBRARY_STATE);
   const [version, setVersion] = useState(0);
   const [toastMsg, setToast] = useState<{ msg: string; kind: "ok" | "err"; ms?: number } | null>(null);
@@ -456,7 +466,7 @@ export default function App() {
         setPaletteOpen((prev) => !prev);
         return;
       }
-      if (paletteOpen || arcadeOpen) return;
+      if (paletteOpen || arcadeOpen || helpOpen) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "b") {
@@ -483,7 +493,29 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [page, paletteOpen, arcadeOpen, toggleSidebar, go, setView]);
+  }, [page, paletteOpen, arcadeOpen, helpOpen, toggleSidebar, go, setView]);
+
+  const endTour = useCallback(() => {
+    setTourIndex(null);
+    markTourDone();
+  }, []);
+
+  // Each tour step shows its area behind the card.
+  useEffect(() => {
+    if (tourIndex == null) return;
+    const step = TOUR_STEPS[tourIndex];
+    go(step.page, undefined, step.view);
+  }, [tourIndex]); // only when the step changes, not on every navigation
+
+  useEffect(() => {
+    const onF1 = (e: KeyboardEvent) => {
+      if (e.key !== "F1" || document.body.dataset.calibrating === "1") return;
+      e.preventDefault();
+      setHelpOpen((v) => !v);
+    };
+    window.addEventListener("keydown", onF1);
+    return () => window.removeEventListener("keydown", onF1);
+  }, []);
 
   const handleBrandClick = () => {
     const now = Date.now();
@@ -521,12 +553,13 @@ export default function App() {
                 )}
                 {group.items.map(({ page: p, label, icon: Icon, shortcutIndex }) => {
                   const isActive = page === p;
+                  const tourFocus = tourIndex != null && TOUR_STEPS[tourIndex].page === p;
                   const subs = PAGE_SUBVIEWS[p];
                   const hasSubs = subs.length > 0;
                   const isExpanded = !collapsed && hasSubs && (expandedPages[p] || isActive);
                   return (
                     <div key={p} className="nav-branch">
-                      <div className={`nav-row ${isActive ? "active" : ""}`}>
+                      <div className={`nav-row ${isActive ? "active" : ""} ${tourFocus ? "tour-focus" : ""}`}>
                         <button
                           type="button"
                           className={`nav-btn ${isActive ? "active" : ""}`}
@@ -614,6 +647,7 @@ export default function App() {
             syncProgress={syncProgress}
             onSelectSubView={(v) => setView(page, v as never)}
             onOpenPalette={() => setPaletteOpen(true)}
+            onOpenHelp={() => setHelpOpen(true)}
           />
           {updater.available && !updater.dismissed && (
             <div className="update-banner" role="region" aria-label="App update available">
@@ -681,6 +715,25 @@ export default function App() {
       />
 
       <StudioArcade open={arcadeOpen} onClose={() => setArcadeOpen(false)} />
+
+      {helpOpen && (
+        <HelpDialog
+          page={page}
+          onClose={() => setHelpOpen(false)}
+          onStartTour={() => {
+            setHelpOpen(false);
+            setTourIndex(0);
+          }}
+        />
+      )}
+      {tourIndex != null && (
+        <TourCard
+          index={tourIndex}
+          onBack={() => setTourIndex((i) => Math.max(0, (i ?? 0) - 1))}
+          onNext={() => setTourIndex((i) => Math.min(TOUR_STEPS.length - 1, (i ?? 0) + 1))}
+          onClose={endTour}
+        />
+      )}
 
       {toastMsg && (
         <div

@@ -1,6 +1,6 @@
 // Pure coaching & plain-English translation helpers for RhythmSync.
 // Keeps statistical methodology honest while making findings immediately readable.
-import type { AnalysedEvent, GroupStats, Histogram, PlaySummary, QuaverTimingConfig, SessionAnalysis } from "./api.ts";
+import type { AnalysedEvent, GroupStats, Histogram, PlaySummary, QuaverTimingConfig, SessionAnalysis, TimingBaseline } from "./api.ts";
 import { fmtMs, fmtNum, fmtTime } from "./format.ts";
 
 export interface ReplayGridDiagnosis {
@@ -510,7 +510,12 @@ export function describeDrift(drift: SessionAnalysis["drift"]): { label: string;
   return { label: "Timing drifted later over the song", value: val, tone: "warn" };
 }
 
-export function buildMainFinding(play: PlaySummary, a: SessionAnalysis): MainFinding {
+/** True when this chart's bias is explained by the map's own timing rather than the player's offset. */
+export function isMapTimingOff(baseline: TimingBaseline | null | undefined): baseline is TimingBaseline {
+  return baseline?.verdict === "map" && Math.abs(baseline.player_median_ms) < 8;
+}
+
+export function buildMainFinding(play: PlaySummary, a: SessionAnalysis, baseline?: TimingBaseline | null): MainFinding {
   const med = a.heads.median;
   const absMed = Number.isFinite(med) ? Math.abs(med) : 0;
   const dir = med < 0 ? "early" : "late";
@@ -529,17 +534,42 @@ export function buildMainFinding(play: PlaySummary, a: SessionAnalysis): MainFin
     ? ab.loss_from_spread >= 2.0 && ab.loss_from_spread > ab.loss_from_bias
     : a.heads.mad >= 28;
 
+  if (biasDominant && absMed >= 10 && isMapTimingOff(baseline)) {
+    const rel = baseline.chart_vs_player_ms;
+    const mapDir = rel < 0 ? "early" : "late";
+    const repeated = baseline.chart_plays >= 2;
+    const local = baseline.suggested_local_offset_ms;
+    return {
+      eyebrow: "Main finding",
+      headlinePrefix: "This map looks timed ",
+      headlineEmphasis: `${Math.abs(rel).toFixed(0)} ms off.`,
+      headlineSuffix: "",
+      badge: `${fmtMs(med, 0)} here · ${fmtMs(baseline.player_median_ms, 0)} usual`,
+      body: `You landed ${absMed.toFixed(0)} ms ${dir} on this chart, but across ${baseline.n_charts} other charts at the same offset your usual timing is ${fmtMs(baseline.player_median_ms, 0)}. Maps are often timed a little early or late, so this points at the map${repeated ? ` (it repeated over ${baseline.chart_plays} plays)` : ""}, not your global offset.`,
+      causeNote:
+        local != null
+          ? `Leave your global offset alone. To fix just this map, set its local offset in Quaver to ${local} ms (hits here land ${mapDir}).`
+          : `Leave your global offset alone. If this chart feels ${mapDir} again next time, RhythmSync will suggest a local offset for this map only.`,
+      primaryAction: "replay",
+      primaryLabel: "Explore in Replay Studio",
+    };
+  }
+
   if (biasDominant && absMed >= 10) {
     const driftSentence = driftSig
       ? ` Your timing also became ${drift!.slope_ms_per_min < 0 ? "earlier" : "later"} as the song progressed.`
       : "";
+    const usual =
+      baseline?.verdict === "player"
+        ? ` That matches your usual ${fmtMs(baseline.player_median_ms, 0)} across ${baseline.n_charts} other charts, so it is not just this map.`
+        : "";
     return {
       eyebrow: "Main finding",
       headlinePrefix: "You're consistently hitting ",
       headlineEmphasis: `too ${dir}.`,
       headlineSuffix: "",
       badge: `${fmtMs(med, 0)} ${dir} (median)`,
-      body: `Across ${a.heads.n.toLocaleString()} judged note heads, your median hit landed ${absMed.toFixed(0)} ms ${dir === "early" ? "ahead of" : "behind"} the beat.${driftSentence}`,
+      body: `Across ${a.heads.n.toLocaleString()} judged note heads, your median hit landed ${absMed.toFixed(0)} ms ${dir === "early" ? "ahead of" : "behind"} the beat.${usual}${driftSentence}`,
       causeNote:
         "Measured timing bias alone cannot separate audio/display offset from a personal timing habit — verify with a calibration test before changing your game offset.",
       primaryAction: "calibration",
@@ -692,13 +722,14 @@ export function buildNextSteps(
   a: SessionAnalysis,
   hardestSection: { start_ms: number; end_ms: number } | null,
   rate: number,
+  baseline?: TimingBaseline | null,
 ): NextStep[] {
   const steps: NextStep[] = [];
   const absMed = Number.isFinite(a.heads.median) ? Math.abs(a.heads.median) : 0;
   const dir = a.heads.median < 0 ? "early" : "late";
   const costliest = a.accuracy_breakdown?.costliest_patterns[0] ?? null;
 
-  if (absMed >= 10) {
+  if (absMed >= 10 && !isMapTimingOff(baseline)) {
     steps.push({
       id: "calibrate",
       title: "Check your timing & calibration",

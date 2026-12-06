@@ -248,6 +248,13 @@ pub struct OffsetRecommendation {
     pub recommended_offset_ms: Option<i32>,
     pub reasons: Vec<String>,
     pub caveats: Vec<String>,
+    /// Robust spread (MAD) of per-chart medians: how much map timing varies between charts.
+    #[serde(default)]
+    pub map_spread_ms: Option<f64>,
+    /// Charts whose median sits far from the others; most likely mapped early/late. The median
+    /// already ignores them, but they are listed so they are not mistaken for an offset problem.
+    #[serde(default)]
+    pub off_mapped_charts: Vec<ChartMedian>,
 }
 
 pub const MIN_CHARTS: usize = 3;
@@ -282,6 +289,8 @@ pub fn recommend_offset(charts: &[ChartTiming], current_offset_ms: Option<i32>) 
         recommended_offset_ms: None,
         reasons: Vec::new(),
         caveats,
+        map_spread_ms: None,
+        off_mapped_charts: Vec::new(),
     };
     if per_chart.len() < MIN_CHARTS || n_hits < MIN_HITS {
         reasons.push(format!(
@@ -298,6 +307,16 @@ pub fn recommend_offset(charts: &[ChartTiming], current_offset_ms: Option<i32>) 
         Some(Interval { estimate: stats::median(&meds), lo: s[0], hi: s[s.len() - 1] })
     });
     rec.estimate = est;
+    let centre = stats::median(&meds);
+    let spread = stats::mad(&meds);
+    rec.map_spread_ms = Some(spread);
+    let limit = (3.0 * spread).max(2.0 * MAP_DEVIATION_MS);
+    rec.off_mapped_charts = per_chart.iter().filter(|c| (c.median - centre).abs() >= limit).cloned().collect();
+    if spread >= 6.0 {
+        rec.caveats.push(format!(
+            "Map timing varies: your chart medians spread about ±{spread:.0} ms. That is normal mapping variation, so a single map that feels early or late needs a per-map local offset, not a global change."
+        ));
+    }
     // Leave-one-chart-out validation.
     let (mut before, mut after) = (0.0, 0.0);
     for i in 0..meds.len() {
@@ -784,9 +803,124 @@ pub fn analyse_offset_profile(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Map timing vs player timing (per-play offset sanity check)
+// ---------------------------------------------------------------------------
+
+/// Charts are often mapped a few ms (sometimes 15+ ms) early or late. A single play's bias
+/// therefore cannot tell "your offset is wrong" apart from "this map is timed off".
+/// This compares a chart against the player's usual timing on *other* charts at the same offset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimingBaseline {
+    /// Median of per-chart median errors on other charts (real ms, negative = early).
+    pub player_median_ms: f64,
+    pub n_charts: usize,
+    /// Median of this chart's per-play medians at the same settings (includes the current play).
+    pub chart_median_ms: f64,
+    pub chart_plays: usize,
+    /// `chart_median_ms - player_median_ms`: how far this map sits from your usual timing.
+    pub chart_vs_player_ms: f64,
+    /// `"map"` (this chart is off vs your usual), `"player"` (you are off everywhere), or `"neutral"`.
+    pub verdict: String,
+    /// Quaver `LocalOffset` that would centre this map, once it repeated over 2+ plays.
+    pub suggested_local_offset_ms: Option<i64>,
+}
+
+pub const BASELINE_MIN_CHARTS: usize = 3;
+/// Map timing differences smaller than this are ignored (normal play-to-play noise).
+pub const MAP_DEVIATION_MS: f64 = 8.0;
+
+/// `other_plays`: `(chart_id, head median)` for plays on other charts at the same offset.
+/// `chart_play_medians`: head medians of this chart's plays (including the current one).
+/// `rate` and `current_local_offset_ms` convert the deviation into Quaver's song-time `LocalOffset`.
+pub fn timing_baseline(
+    other_plays: &[(i64, f64)],
+    chart_play_medians: &[f64],
+    rate: f64,
+    current_local_offset_ms: i64,
+) -> Option<TimingBaseline> {
+    let mut by_chart: std::collections::BTreeMap<i64, Vec<f64>> = std::collections::BTreeMap::new();
+    for &(chart, m) in other_plays {
+        if m.is_finite() {
+            by_chart.entry(chart).or_default().push(m);
+        }
+    }
+    if by_chart.len() < BASELINE_MIN_CHARTS {
+        return None;
+    }
+    let chart_meds: Vec<f64> = by_chart.values().map(|v| stats::median(v)).collect();
+    let player = stats::median(&chart_meds);
+    let own: Vec<f64> = chart_play_medians.iter().copied().filter(|m| m.is_finite()).collect();
+    if own.is_empty() {
+        return None;
+    }
+    let chart = stats::median(&own);
+    let rel = chart - player;
+    let verdict = if rel.abs() >= MAP_DEVIATION_MS {
+        "map"
+    } else if player.abs() >= MAP_DEVIATION_MS {
+        "player"
+    } else {
+        "neutral"
+    };
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    let suggested_local_offset_ms =
+        (verdict == "map" && own.len() >= 2).then(|| current_local_offset_ms + (rel * rate).round() as i64);
+    Some(TimingBaseline {
+        player_median_ms: player,
+        n_charts: by_chart.len(),
+        chart_median_ms: chart,
+        chart_plays: own.len(),
+        chart_vs_player_ms: rel,
+        verdict: verdict.to_string(),
+        suggested_local_offset_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_blames_the_map_when_other_charts_are_centred() {
+        let others = [(1, -2.0), (1, 1.0), (2, 0.5), (3, -1.0), (4, 2.0)];
+        let b = timing_baseline(&others, &[15.0, 13.0], 1.0, 0).unwrap();
+        assert_eq!(b.verdict, "map");
+        assert_eq!(b.n_charts, 4);
+        assert!((b.chart_vs_player_ms - 14.0).abs() < 1.5);
+        // Hits land late on this map, so LocalOffset rises (Quaver's opposite-sign convention).
+        assert!(b.suggested_local_offset_ms.unwrap() > 10);
+    }
+
+    #[test]
+    fn baseline_blames_the_player_when_every_chart_is_early() {
+        let others = [(1, -14.0), (2, -12.0), (3, -15.0)];
+        let b = timing_baseline(&others, &[-13.0], 1.0, 0).unwrap();
+        assert_eq!(b.verdict, "player");
+        assert_eq!(b.suggested_local_offset_ms, None);
+    }
+
+    #[test]
+    fn baseline_needs_repeats_before_suggesting_a_local_offset_and_scales_by_rate() {
+        let others = [(1, 0.0), (2, 0.0), (3, 0.0)];
+        let once = timing_baseline(&others, &[-12.0], 1.2, 5).unwrap();
+        assert_eq!(once.verdict, "map");
+        assert_eq!(once.suggested_local_offset_ms, None);
+        let twice = timing_baseline(&others, &[-12.0, -12.0], 1.2, 5).unwrap();
+        assert_eq!(twice.suggested_local_offset_ms, Some(5 - 14));
+        assert!(timing_baseline(&others[..2], &[-12.0], 1.0, 0).is_none());
+    }
+
+    #[test]
+    fn offset_recommendation_reports_map_spread_and_ignores_off_mapped_charts() {
+        let mk = |id: i64, m: f64| ChartTiming { chart_id: id, label: format!("c{id}"), errors: vec![m; 80] };
+        let charts = vec![mk(1, -1.0), mk(2, 1.0), mk(3, 0.0), mk(4, 2.0), mk(5, 18.0)];
+        let rec = recommend_offset(&charts, Some(0));
+        assert_eq!(rec.recommended_change_ms, None);
+        assert_eq!(rec.off_mapped_charts.len(), 1);
+        assert_eq!(rec.off_mapped_charts[0].chart_id, 5);
+        assert!(rec.map_spread_ms.unwrap() > 0.0);
+    }
     use crate::analysis::synth::normal;
     use crate::stats::Rng;
 

@@ -22,6 +22,9 @@ const RECENT_PLAY_MS: i64 = DAY_MS;
 const STALE_MS: i64 = 60 * DAY_MS;
 const JITTER: f64 = 0.06;
 const REUSE_PENALTY: f64 = 0.12;
+/// Score lost per recent plan that showed a chart the player then skipped (capped), so playlists rotate.
+const SKIPPED_PENALTY: f64 = 0.15;
+const SKIPPED_CAP: u32 = 4;
 const RATE_PUSH_RATES: [f64; 8] = [1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.35, 1.4];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -212,6 +215,9 @@ pub struct PlannerConfig {
     pub experiment_md5s: Vec<(String, String, f64)>,
     #[serde(default)]
     pub suppressed_weakness_keys: Vec<String>,
+    /// Lower-case chart MD5 -> how many recent plans showed it without it being played.
+    #[serde(default)]
+    pub recently_skipped: HashMap<String, u32>,
 }
 
 impl Default for PlannerConfig {
@@ -227,6 +233,7 @@ impl Default for PlannerConfig {
             enabled_slots: None,
             experiment_md5s: Vec::new(),
             suppressed_weakness_keys: Vec::new(),
+            recently_skipped: HashMap::new(),
         }
     }
 }
@@ -488,6 +495,9 @@ fn base_adjust(ctx: &Ctx, c: &CandidateChart, rate_push_exempt: bool) -> f64 {
     if recently_played(c, ctx.cfg.now_ms) && !(rate_push_exempt && c.clean_clears_at_1x >= 2) {
         s -= 0.6;
     }
+    if let Some(&n) = ctx.cfg.recently_skipped.get(&c.md5.to_ascii_lowercase()) {
+        s -= SKIPPED_PENALTY * n.min(SKIPPED_CAP) as f64;
+    }
     s
 }
 
@@ -681,6 +691,33 @@ fn is_trivially_below_level(ctx: &Ctx, e: &Evaluated) -> bool {
     false
 }
 
+/// Comfort picks must be near-certain clears.
+const COMFORT_MIN_P_CLEAR: f64 = 0.85;
+
+/// Comfort and accuracy picks never sit above the difficulty the player typically clears.
+fn above_comfort_ceiling(ctx: &Ctx, e: &Evaluated) -> bool {
+    match (
+        ctx.model.typical_clear_diff.filter(|&d| d >= 2.0),
+        gd_at(e.c, e.rate, ctx.model.params.rate_exponent).filter(|&g| g.is_finite() && g > 0.0),
+    ) {
+        (Some(typ), Some(gd)) => gd > typ * 0.95,
+        _ => false,
+    }
+}
+
+/// Today's session as a ramp: warm-ups first (easiest first), then everything else from the
+/// most to the least likely to hit the target, so the session does not jump straight from
+/// comfort to the hardest chart.
+fn ramp_order(items: &mut [PlannedItem]) {
+    items.sort_by(|a, b| {
+        let wa = a.role != ItemRole::WarmUp;
+        let wb = b.role != ItemRole::WarmUp;
+        wa.cmp(&wb)
+            .then(b.p_target.total_cmp(&a.p_target))
+            .then(b.predicted_acc.total_cmp(&a.predicted_acc))
+    });
+}
+
 /// Score one evaluated chart for a role. `None` = not eligible.
 fn score_role(ctx: &Ctx, role: ItemRole, e: &Evaluated) -> Option<(f64, String, bool)> {
     if role != ItemRole::Experiment && is_trivially_below_level(ctx, e) {
@@ -698,10 +735,13 @@ fn score_role(ctx: &Ctx, role: ItemRole, e: &Evaluated) -> Option<(f64, String, 
     let out = match role {
         ItemRole::Experiment => return None,
         ItemRole::WarmUp => {
-            if !matches!(z, DifficultyZone::Comfort | DifficultyZone::Reinforce | DifficultyZone::RazorsEdge) {
+            if !matches!(z, DifficultyZone::Comfort | DifficultyZone::Reinforce)
+                || pr.p_clear < COMFORT_MIN_P_CLEAR
+                || above_comfort_ceiling(ctx, e)
+            {
                 return None;
             }
-            let desired = (t + 0.15 * u).min(97.5);
+            let desired = (t + 0.45 * u).min(98.5);
             let zone_bonus = match z {
                 DifficultyZone::Reinforce => 0.18,
                 DifficultyZone::Comfort => 0.10,
@@ -812,7 +852,9 @@ fn score_role(ctx: &Ctx, role: ItemRole, e: &Evaluated) -> Option<(f64, String, 
             (s, why.to_string())
         }
         ItemRole::Accuracy => {
-            if !matches!(z, DifficultyZone::Comfort | DifficultyZone::Reinforce | DifficultyZone::RazorsEdge) {
+            if !matches!(z, DifficultyZone::Comfort | DifficultyZone::Reinforce | DifficultyZone::RazorsEdge)
+                || above_comfort_ceiling(ctx, e)
+            {
                 return None;
             }
             let room = match e.c.best_acc {
@@ -1347,17 +1389,9 @@ pub fn plan_all_playlists(
         }
         let mut items: Vec<PlannedItem> = picks.iter().map(|s| to_item(&ctx, candidates, s)).collect();
         if slot == PlaylistSlot::TodaysSession {
-            let rank = |r: ItemRole| match r {
-                ItemRole::WarmUp => 0,
-                ItemRole::Accuracy => 1,
-                ItemRole::SightRead => 2,
-                ItemRole::Push => 3,
-                ItemRole::Weakness => 4,
-                ItemRole::Reach => 5,
-                ItemRole::Stamina => 6,
-                _ => 7,
-            };
-            items.sort_by_key(|i| rank(i.role));
+            ramp_order(&mut items);
+        } else if slot == PlaylistSlot::WarmUp {
+            items.sort_by(|a, b| b.p_target.total_cmp(&a.p_target));
         }
         if slot != PlaylistSlot::Experiments && items.len() < n {
             notes.push(format!(
@@ -1573,7 +1607,8 @@ mod tests {
     fn allowed(slot: PlaylistSlot, z: DifficultyZone) -> bool {
         use DifficultyZone::*;
         match slot {
-            PlaylistSlot::WarmUp | PlaylistSlot::AccuracyTraining => matches!(z, Comfort | Reinforce | RazorsEdge),
+            PlaylistSlot::WarmUp => matches!(z, Comfort | Reinforce),
+            PlaylistSlot::AccuracyTraining => matches!(z, Comfort | Reinforce | RazorsEdge),
             PlaylistSlot::PushLimits => matches!(z, Reinforce | RazorsEdge | Breakthrough),
             PlaylistSlot::Breakthrough => z == Breakthrough,
             PlaylistSlot::ProgressValidation => matches!(z, Reinforce | RazorsEdge),
@@ -2018,5 +2053,45 @@ mod tests {
             avg_gd(&stretch, PlaylistSlot::TodaysSession),
             avg_gd(&gentle, PlaylistSlot::TodaysSession),
         );
+    }
+
+    #[test]
+    fn comfort_zone_only_holds_near_certain_clears_at_or_below_typical_level() {
+        let m = model();
+        let lib = library(&m);
+        let plan = plan_all_playlists(&m, &lib, &[], &cfg());
+        let comfort = plan.playlist(PlaylistSlot::WarmUp).unwrap();
+        assert!(!comfort.items.is_empty());
+        for it in &comfort.items {
+            assert!(matches!(it.zone, DifficultyZone::Comfort | DifficultyZone::Reinforce), "{:?}", it.zone);
+            assert!(it.p_clear >= COMFORT_MIN_P_CLEAR, "comfort pick with {:.2} clear chance", it.p_clear);
+        }
+    }
+
+    #[test]
+    fn todays_session_ramps_from_warm_up_to_hardest() {
+        let m = model();
+        let lib = library(&m);
+        let plan = plan_all_playlists(&m, &lib, &[], &cfg());
+        let today = plan.playlist(PlaylistSlot::TodaysSession).unwrap();
+        let first_non_warm = today.items.iter().position(|i| i.role != ItemRole::WarmUp).unwrap_or(today.items.len());
+        assert!(today.items[first_non_warm..].iter().all(|i| i.role != ItemRole::WarmUp));
+        for w in today.items[first_non_warm..].windows(2) {
+            assert!(w[0].p_target >= w[1].p_target, "ramp broke: {} then {}", w[0].p_target, w[1].p_target);
+        }
+    }
+
+    #[test]
+    fn charts_shown_but_skipped_rotate_out_of_playlists() {
+        let m = model();
+        let lib = library(&m);
+        let first = plan_all_playlists(&m, &lib, &[], &cfg());
+        let shown: Vec<String> = first.playlist(PlaylistSlot::WarmUp).unwrap().items.iter().map(|i| i.md5.to_ascii_lowercase()).collect();
+        assert!(!shown.is_empty());
+        let skipped: HashMap<String, u32> = shown.iter().map(|m| (m.clone(), 3)).collect();
+        let next = plan_all_playlists(&m, &lib, &[], &PlannerConfig { recently_skipped: skipped, ..cfg() });
+        let again: Vec<String> = next.playlist(PlaylistSlot::WarmUp).unwrap().items.iter().map(|i| i.md5.to_ascii_lowercase()).collect();
+        let repeats = again.iter().filter(|m| shown.contains(m)).count();
+        assert!(repeats < shown.len(), "every skipped chart came back ({repeats}/{})", shown.len());
     }
 }

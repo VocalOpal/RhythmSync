@@ -211,9 +211,12 @@ function SessionView({
     }
   };
 
-  const mainFinding = useMemo(() => (a ? buildMainFinding(play, a) : null), [play, a]);
+  const mainFinding = useMemo(() => (a ? buildMainFinding(play, a, d.timing_baseline) : null), [play, a, d.timing_baseline]);
   const plainMetrics = useMemo(() => (a ? buildPlainMetrics(play, a, d.quaver_timing) : []), [play, a, d.quaver_timing]);
-  const nextSteps = useMemo(() => (a ? buildNextSteps(play, a, hardestSection, rate) : []), [play, a, hardestSection, rate]);
+  const nextSteps = useMemo(
+    () => (a ? buildNextSteps(play, a, hardestSection, rate, d.timing_baseline) : []),
+    [play, a, hardestSection, rate, d.timing_baseline],
+  );
   const populations = useMemo(() => (a ? summarizePopulations(play, a) : null), [play, a]);
   const handComparison = useMemo(
     () => (a ? buildHandComparison(a, ev, chart?.key_count ?? play.key_count ?? 4, laneKeys, d.pattern_rules) : null),
