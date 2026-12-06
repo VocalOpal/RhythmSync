@@ -57,7 +57,7 @@ export function Home() {
   if (!data) return <Loading />;
 
   const [home, info, growth] = data;
-  const liveWatchOn = nav.settings.auto_sync_quaver !== "0" && Boolean(info.quaver_dir);
+  const liveWatchOn = nav.settings.auto_sync_quaver !== "0" && (Boolean(info.quaver_dir) || Boolean(info.games?.includes("osu_mania")));
   const latestPlay = home.recent[0] ?? null;
 
   const onboardingSteps: { done: boolean; label: string; act: () => void }[] = [

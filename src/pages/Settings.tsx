@@ -259,13 +259,13 @@ export function SettingsPage() {
 
       {view === "automation" && (
         <section className="band" style={{ maxWidth: 680 }}>
-          <div className="section-head"><h3>Quaver automation</h3></div>
+          <div className="section-head"><h3>Automation</h3></div>
           <div className="stack" style={{ gap: 14 }}>
             <label className="setting-toggle">
               <input type="checkbox" checked={s.auto_sync_quaver !== "0"} onChange={(e) => toggle("auto_sync_quaver", e.target.checked)} />
               <span>
                 <strong>Auto-sync replays</strong>
-                <small>Watches your Quaver replay folder and imports new replays on launch, file change, or window focus.</small>
+                <small>Watches your Quaver and osu! replay folders and imports new replays on launch and as soon as a play is saved.</small>
               </span>
             </label>
             <label className="setting-toggle">

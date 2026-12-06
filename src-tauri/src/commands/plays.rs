@@ -251,7 +251,7 @@ pub async fn osu_info(state: State<'_, AppState>) -> R<Value> {
 }
 
 #[tauri::command]
-pub async fn set_osu_dir(state: State<'_, AppState>, path: String) -> R<String> {
+pub async fn set_osu_dir(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> R<String> {
     check_len("path", &path, 1024)?;
     let wr = state.writer.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -259,7 +259,38 @@ pub async fn set_osu_dir(state: State<'_, AppState>, path: String) -> R<String> 
             .ok_or("That folder doesn't look like osu!. Pick the osu!lazer data folder (with files/ and client.realm) or the osu!stable folder (with Songs/ and osu!.exe).")?;
         let s = wr.lock().unwrap_or_else(|p| p.into_inner());
         db::set_setting(&s.conn, if kind == "lazer" { "osu_lazer_dir" } else { "osu_stable_dir" }, &path).map_err(e)?;
+        let dirs = crate::osu_import::osu_dirs(&s.conn);
+        crate::watcher::watch_osu_dirs(&app, dirs.lazer.as_deref(), dirs.stable.as_deref());
         Ok(kind.to_string())
+    })
+    .await
+    .map_err(e)?
+}
+
+/// Auto-sync: `full` catches up on plays made while RhythmSync was closed; otherwise only the
+/// files the osu! folder watcher saw change are imported.
+#[tauri::command]
+pub async fn poll_osu_changes(app: tauri::AppHandle, state: State<'_, AppState>, full: Option<bool>) -> R<ImportReport> {
+    let wr = state.writer.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = wr.lock().unwrap_or_else(|p| p.into_inner());
+        let dirs = crate::osu_import::osu_dirs(&s.conn);
+        if !dirs.any() {
+            return Ok(ImportReport::default());
+        }
+        crate::watcher::watch_osu_dirs(&app, dirs.lazer.as_deref(), dirs.stable.as_deref());
+        let report = if full == Some(true) {
+            crate::watcher::take_osu_pending();
+            crate::osu_import::sync(&s, &dirs)
+        } else {
+            let paths = crate::watcher::take_osu_pending();
+            crate::osu_import::import_changed(&s, &paths)
+        };
+        if report.imported > 0 {
+            allow_backgrounds(&app, &s);
+            coach::resolve_live_predictions(&s.conn);
+        }
+        Ok(report)
     })
     .await
     .map_err(e)?

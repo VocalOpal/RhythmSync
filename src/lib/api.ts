@@ -505,6 +505,10 @@ export interface Growth {
   comparisons: GrowthComparison[]; difficulty_then: number | null; difficulty_now: number | null;
   charts: ChartProgress[]; charts_improved: number; charts_median_change: number | null; sessions: GrowthSession[]; milestones: Milestone[];
   latest_sitting?: LatestSitting | null;
+  /** Key mode these numbers are for; 4K and 7K are never mixed. */
+  key_count?: number;
+  /** Key modes with plays in the active game, most recently played first. */
+  key_counts?: number[];
 }
 
 // ---- Adaptive Skill Model, Self-Correcting Calibration & Native Quaver Playlists ----
@@ -1148,6 +1152,7 @@ export const api = {
   osuInfo: () => invoke<OsuInfo>("osu_info"),
   setOsuDir: (path: string) => invoke<"lazer" | "stable">("set_osu_dir", { path }),
   scanOsu: () => invoke<ImportReport>("scan_osu"),
+  pollOsuChanges: (full = false) => invoke<ImportReport>("poll_osu_changes", { full }),
   pollQuaverChanges: () => invoke<PollQuaverResult>("poll_quaver_changes"),
   importFiles: (paths: string[]) => invoke<ImportReport>("import_files", { paths }),
   recomputeAll: () => invoke<ImportReport>("recompute_all"),
@@ -1155,7 +1160,7 @@ export const api = {
   getSession: (id: number) => invoke<SessionDetail>("get_session", { id }),
   updatePlay: (update: { id: number; tags?: string; device_profile_id?: number | null }) => invoke<void>("update_play", { update }),
   getProfile: () => invoke<{ dimensions: DimensionTrend[]; validated_plays: number }>("get_profile"),
-  getGrowth: (window: number) => invoke<Growth>("get_growth", { window }),
+  getGrowth: (window: number, keyCount?: number) => invoke<Growth>("get_growth", { window, keyCount }),
   getWeaknesses: () => invoke<{ weaknesses: WeaknessItem[]; validated_plays: number }>("get_weaknesses"),
   createExercise: (input: { weakness_key: string; rate: number | null; target_reps: number; rest_seconds: number; notes: string; chart_id?: number | null }) => invoke<number>("create_exercise", { input }),
   listExercises: () => invoke<Exercise[]>("list_exercises"),

@@ -222,7 +222,8 @@ export function Devices() {
                         ? `BASS ~${info.quaver_device_buffer_ms} ms step`
                         : "BASS audio clock",
                   },
-                  { label: "Drill clips in Quaver", value: String(clips.length), sub: clips.length > 0 ? "Temporary practice folders" : "Clean" },
+                  // Only worth a tile when there is something to clean up (the row below handles it).
+                  ...(clips.length > 0 ? [{ label: "Drill clips in Quaver", value: String(clips.length), sub: "Temporary practice folders" }] : []),
                 ]}
               />
             )}
@@ -371,7 +372,7 @@ export function Devices() {
             <div className="faint xs" style={{ marginTop: 12 }}>
               Supported: osu!mania replays from osu!lazer and osu!stable on native mania beatmaps, any key count (coaching for 4K and 7K),
               Mirror, Hard Rock, Easy, Double Time, Half Time and other rate changes, Score V2 / lazer judgement rules. Not supported: converted
-              osu!standard beatmaps, Random, Autoplay. osu!lazer replays are found in its file store and exports folder; play a map, then Sync.
+              osu!standard beatmaps, Random, Autoplay. New plays are imported automatically as soon as osu! saves them (Settings → Automation).
             </div>
           </section>
         </div>

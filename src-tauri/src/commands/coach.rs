@@ -1884,6 +1884,33 @@ mod tests {
     use super::*;
     use rhythm_core::model::{JudgedEvent, Judgement};
 
+    /// Manual check against a snapshot of the local app database (read-only copy).
+    #[test]
+    #[ignore]
+    fn real_db_coach_snapshot() {
+        let src = std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("com.rhythmsync.app").join("rhythmsync.db");
+        let tmp = std::env::temp_dir().join(format!("rs-real-coach-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let copy = tmp.join("rhythmsync.db");
+        let ro = rusqlite::Connection::open_with_flags(&src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        ro.execute("VACUUM INTO ?1", [copy.to_string_lossy().as_ref()]).unwrap();
+        drop(ro);
+        let store = Store::new(crate::db::open(&copy).unwrap(), tmp.clone());
+        match load_coach_snapshot(&store, &TrainingCoachRequest::default()) {
+            Ok(snap) => {
+                let plan = compute_coach_plan(snap, &TrainingCoachRequest::default(), now_ms());
+                println!("OK key_count={} available={:?} candidates={}", plan.key_count, plan.available_key_counts, plan.candidates.len());
+                if let Some(today) = plan.plan.playlist(rhythm_core::planner::PlaylistSlot::TodaysSession) {
+                    for it in &today.items {
+                        println!("  {:?} {:?} acc={:.1} gd={:?} {}", it.role, it.zone, it.predicted_acc, it.game_difficulty, it.title);
+                    }
+                }
+            }
+            Err(err) => panic!("coach snapshot failed: {err}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     fn stamina_event(target_ms: i32, kind: EventKind, judgement: Judgement) -> AnalysedEvent {
         AnalysedEvent {
             e: JudgedEvent {

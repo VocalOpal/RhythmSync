@@ -329,10 +329,26 @@ fn suggest_sections(
 }
 
 #[tauri::command]
-pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>) -> R<Value> {
+pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>, key_count: Option<u8>) -> R<Value> {
     let rd = state.reader.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
+        // 4K and 7K are different skills: progress is always shown for one key mode.
+        let key_counts: Vec<i64> = {
+            let mut st = s
+                .conn
+                .prepare(concat!(
+                    "SELECT c.key_count FROM plays p JOIN charts c ON c.id = p.chart_id
+                     WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+                    active_game_sql!(),
+                    " GROUP BY c.key_count ORDER BY MAX(p.played_at) DESC"
+                ))
+                .map_err(e)?;
+            let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+            rows.flatten().collect()
+        };
+        let kc: i64 = key_count.map(i64::from).filter(|k| key_counts.contains(k)).or(key_counts.first().copied()).unwrap_or(4);
+        let is_osu = active_game(&s.conn) == crate::osu_import::GAME;
         let mut st = s
             .conn
             .prepare(concat!(
@@ -340,12 +356,12 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>) -> R<
                         d.ended_early, d.head_mad, d.head_median, c.game_difficulty, p.rate, c.background_path,
                         p.scroll_speed, p.game_offset_ms, p.frame_quant_ms, d.analysis_json, p.fps_limit
                  FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-                 WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+                 WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND c.key_count = ?1 AND p.game = ",
                 active_game_sql!()
             ))
             .map_err(e)?;
         let plays: Vec<growth::GrowthPlay> = st
-            .query_map([], |r| {
+            .query_map([kc], |r| {
                 let rec_str: String = r.get(4)?;
                 let rec: Value = serde_json::from_str(&rec_str).unwrap_or(Value::Null);
                 let acc: f64 = rec["accuracy"].as_f64().unwrap_or(0.0);
@@ -378,7 +394,7 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>) -> R<
                     played_at_ms: r.get(3)?,
                     accuracy: acc,
                     completed: !ended,
-                    grade: grade(acc, ended).into(),
+                    grade: if is_osu { osu_grade(acc, ended) } else { grade(acc, ended) }.into(),
                     spread: r.get::<_, Option<f64>>(6)?.unwrap_or(f64::NAN),
                     bias: r.get::<_, Option<f64>>(7)?.unwrap_or(f64::NAN),
                     // The game's rating is for 1.0x only.
@@ -413,7 +429,10 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>) -> R<
                 }
             }
         }
-        serde_json::to_value(g).map_err(e)
+        let mut out = serde_json::to_value(g).map_err(e)?;
+        out["key_count"] = json!(kc);
+        out["key_counts"] = json!(key_counts);
+        Ok(out)
     })
     .await
     .map_err(e)?

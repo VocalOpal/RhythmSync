@@ -1347,9 +1347,23 @@ pub fn plan_all_playlists(
             PlaylistSlot::TodaysSession => {
                 let mix = session_mix(model, cfg, n);
                 mix_used = mix.clone();
+                // Tester feedback: one comfort pick followed by five ceiling charts "just kills you".
+                // Unless the player asks to push, only Push/Reach picks sit at the ceiling; the other
+                // roles use solid, reinforcing charts so the session ramps instead of jumping.
+                let gentle_by_idx: HashMap<(usize, u64), bool> = evals
+                    .iter()
+                    .map(|e| ((e.idx, e.rate.to_bits()), matches!(e.pred.zone, DifficultyZone::Comfort | DifficultyZone::Reinforce)))
+                    .collect();
                 let mut all = Vec::new();
                 for &(role, k) in &mix {
-                    let pool = score_all(&ctx, role, &evals);
+                    let mut pool = score_all(&ctx, role, &evals);
+                    if cfg.push_bias <= 0.3 && !matches!(role, ItemRole::Push | ItemRole::Reach | ItemRole::WarmUp) {
+                        let gentle: Vec<Scored> =
+                            pool.iter().filter(|s| gentle_by_idx.get(&(s.idx, s.rate.to_bits())).copied().unwrap_or(false)).cloned().collect();
+                        if gentle.len() >= k {
+                            pool = gentle;
+                        }
+                    }
                     all.extend(select(pool, k, &mut rng, &usage, &mut groups, &mut taken, candidates, None));
                 }
                 // Backfill with push / comfort picks if some role had no eligible charts.
@@ -2079,6 +2093,26 @@ mod tests {
         for w in today.items[first_non_warm..].windows(2) {
             assert!(w[0].p_target >= w[1].p_target, "ramp broke: {} then {}", w[0].p_target, w[1].p_target);
         }
+    }
+
+    #[test]
+    fn balanced_session_is_not_mostly_ceiling_charts() {
+        let m = model();
+        let lib = library(&m);
+        let hard = |p: &FullTrainingPlan| {
+            let items = &p.playlist(PlaylistSlot::TodaysSession).unwrap().items;
+            let n = items
+                .iter()
+                .filter(|i| matches!(i.zone, DifficultyZone::RazorsEdge | DifficultyZone::Breakthrough | DifficultyZone::Overwhelming))
+                .count();
+            (n, items.len())
+        };
+        let (n_hard, total) = hard(&plan_all_playlists(&m, &lib, &[], &PlannerConfig { playlist_size: 10, ..cfg() }));
+        assert!(total >= 6);
+        assert!(n_hard * 2 <= total, "balanced session had {n_hard}/{total} ceiling charts");
+        // Asking to push still allows a ceiling-heavy session.
+        let (push_hard, _) = hard(&plan_all_playlists(&m, &lib, &[], &PlannerConfig { push_bias: 1.0, playlist_size: 10, ..cfg() }));
+        assert!(push_hard >= n_hard);
     }
 
     #[test]

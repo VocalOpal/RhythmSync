@@ -69,7 +69,7 @@ export const PAGE_HELP: Record<Page, PageHelp> = {
     title: "Games & Devices",
     summary: "Connect your game folders and describe your setup.",
     sections: [
-      { heading: "Games", text: "Point RhythmSync at your Quaver or osu! install. Quaver replays import automatically while the app is open; for osu!mania, press Sync replays after playing." },
+      { heading: "Games", text: "Point RhythmSync at your Quaver or osu! install. New replays (Quaver and osu!mania) import automatically while the app is open." },
       { heading: "Both games", text: "If you play Quaver and osu!mania, the switch in the title bar picks which game the coach, Training and offset advice look at. Games are never mixed." },
       { heading: "Profiles", text: "Optional hardware setups (keyboard, audio) you can tag plays with, to compare setups later." },
     ],

@@ -450,6 +450,75 @@ pub fn sync(store: &Store, dirs: &OsuDirs) -> ImportReport {
     report
 }
 
+/// Beatmaps already hashed by earlier syncs (no folder walk): MD5 -> path, osu! files only.
+fn cached_index(conn: &Connection) -> HashMap<String, PathBuf> {
+    let mut out = HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT path, hash FROM chart_index")
+        && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    {
+        for (path, hash) in rows.flatten() {
+            let p = PathBuf::from(path);
+            let osu_like = p.extension().is_none_or(|e| e.eq_ignore_ascii_case("osu"));
+            if osu_like && p.is_file() {
+                out.insert(hash.to_ascii_lowercase(), p);
+            }
+        }
+    }
+    out
+}
+
+/// Live update from the folder watcher: import only the files that changed. New beatmaps are
+/// hashed and catalogued first, so a replay saved together with a new map resolves at once.
+pub fn import_changed(store: &Store, paths: &[PathBuf]) -> ImportReport {
+    let mut report = ImportReport::default();
+    let mut new_maps: HashMap<String, PathBuf> = HashMap::new();
+    let mut replays = Vec::new();
+    for p in paths {
+        let Some(head) = read_head(p, 32) else { continue };
+        if osu::looks_like_mania_replay(&head) {
+            replays.push(p.clone());
+        } else if osu::looks_like_osu(&head)
+            && let Ok(b) = read_quaver_file(p, MAX_OSU_BYTES)
+        {
+            new_maps.insert(rhythm_core::quaver::md5_hex(&b), p.clone());
+        }
+    }
+    if replays.is_empty() && new_maps.is_empty() {
+        return report;
+    }
+    if !new_maps.is_empty() {
+        if let Ok(tx) = store.conn.unchecked_transaction() {
+            for (h, p) in &new_maps {
+                let key = p.to_string_lossy().to_string();
+                let (mtime, size) = std::fs::metadata(p)
+                    .map(|m| (m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0), m.len() as i64))
+                    .unwrap_or((0, 0));
+                let _ = tx.execute(
+                    "INSERT INTO chart_index(path, hash, mtime, size) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(path) DO UPDATE SET hash=excluded.hash, mtime=excluded.mtime, size=excluded.size",
+                    params![key, h, mtime, size],
+                );
+            }
+            let _ = tx.commit();
+        }
+        if let Err(e) = update_catalog(&store.conn, &new_maps, false) {
+            report.errors.push(format!("osu! beatmap catalogue: {e}"));
+        }
+    }
+    let mut index = cached_index(&store.conn);
+    index.extend(new_maps);
+    let mut cache = ChartCache::default();
+    if let Ok(tx) = store.conn.unchecked_transaction() {
+        for p in &replays {
+            import_replay(store, &mut cache, p, &index, &mut report);
+        }
+        let _ = tx.commit();
+    }
+    let retry = recompute(store, true, &index);
+    report.errors.extend(retry.errors);
+    report
+}
+
 /// Import loose `.osu` beatmaps and `.osr` replays (drag-and-drop / file picker).
 pub fn import_files(store: &Store, beatmaps: &[PathBuf], replays: &[PathBuf], dirs: &OsuDirs, report: &mut ImportReport) {
     let mut cache = ChartCache::default();
@@ -486,6 +555,11 @@ fn head_is_mania(path: &Path) -> bool {
 /// Index installed osu!mania beatmaps (4K/7K) into `chart_catalog` so Training can recommend
 /// maps you have not played yet. Rows for beatmaps that disappeared are removed.
 pub fn sync_catalog(conn: &Connection, index: &HashMap<String, PathBuf>) -> Result<usize, String> {
+    update_catalog(conn, index, true)
+}
+
+/// `prune: false` only adds/refreshes the given beatmaps (used for live, single-file updates).
+fn update_catalog(conn: &Connection, index: &HashMap<String, PathBuf>, prune: bool) -> Result<usize, String> {
     use rhythm_core::chart_profile::{extract_chart_profile, CHART_PROFILE_VERSION};
     let mut existing: HashMap<String, (i64, String)> = HashMap::new();
     {
@@ -541,7 +615,7 @@ pub fn sync_catalog(conn: &Connection, index: &HashMap<String, PathBuf>) -> Resu
         .map_err(|e| e.to_string())?;
         seen.insert(md5);
     }
-    for old in existing.keys().filter(|k| !seen.contains(*k)) {
+    for old in existing.keys().filter(|k| prune && !seen.contains(*k)) {
         tx.execute("DELETE FROM chart_catalog WHERE game = ?1 AND LOWER(md5) = ?2", params![GAME, old]).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
@@ -647,6 +721,14 @@ mod tests {
         // Re-sync is a no-op; a Quaver catalogue sync must not delete osu! rows.
         let again = sync(&store, &dirs);
         assert_eq!((again.imported, again.duplicates), (0, 1));
+
+        // Live path: the watcher hands over just the new file (no folder walk).
+        let later = OsuReplay { played_at_ms: replay.played_at_ms + 60_000, replay_md5: "00112233445566778899aabbccddeeff".into(), ..replay.clone() };
+        let new_file = stable.join("Data").join("r").join("play2.osr");
+        std::fs::write(&new_file, encode_fixture(&later)).unwrap();
+        let live = import_changed(&store, &[new_file, song.join("map.osu")]);
+        assert!(live.errors.is_empty(), "{:?}", live.errors);
+        assert_eq!((live.imported, live.verified), (1, 1));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

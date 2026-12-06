@@ -284,6 +284,50 @@ export default function App() {
     return () => { if (unlisten) unlisten(); };
   }, []);
 
+  // Live osu! replay watcher: one catch-up sync at launch, then only files osu! just wrote.
+  useEffect(() => {
+    if (settings.auto_sync_quaver === "0") return;
+    let alive = true;
+    let busy = false;
+    let again = false;
+    const poll = async (full: boolean) => {
+      if (!alive) return;
+      if (busy) {
+        again = true;
+        return;
+      }
+      busy = true;
+      try {
+        const r = await api.pollOsuChanges(full);
+        if (alive && r.imported > 0) {
+          setToast({ msg: `Live-synced ${r.imported} new osu!mania ${r.imported === 1 ? "play" : "plays"}`, kind: "ok", ms: 7000 });
+          setVersion((v) => v + 1);
+        }
+      } catch {
+        // Silent when osu! isn't installed.
+      } finally {
+        busy = false;
+        if (again && alive) {
+          again = false;
+          window.setTimeout(() => void poll(false), 250);
+        }
+      }
+    };
+    const initTimer = window.setTimeout(() => void poll(true), 3200);
+    let unlisten: (() => void) | null = null;
+    listen("osu-files-changed", () => void poll(false))
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      window.clearTimeout(initTimer);
+      if (unlisten) unlisten();
+    };
+  }, [settings.auto_sync_quaver]);
+
   // Live Quaver replay watcher
   useEffect(() => {
     if (settings.auto_sync_quaver === "0") return;

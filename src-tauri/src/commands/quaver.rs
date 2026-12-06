@@ -130,6 +130,8 @@ pub fn bootstrap_background_services(app: tauri::AppHandle, writer: Arc<Mutex<St
         let (dir, loaded, loaded_playlists) = {
             let s = reader.lock().unwrap_or_else(|p| p.into_inner());
             allow_backgrounds(&app, &s);
+            let osu = crate::osu_import::osu_dirs(&s.conn);
+            crate::watcher::watch_osu_dirs(&app, osu.lazer.as_deref(), osu.stable.as_deref());
             (
                 quaver_dir(&s),
                 load_pending_from_db(&s.conn),

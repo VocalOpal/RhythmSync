@@ -38,6 +38,7 @@ pub fn run() {
             osu_info,
             set_osu_dir,
             scan_osu,
+            poll_osu_changes,
             poll_quaver_changes,
             import_files,
             recompute_all,

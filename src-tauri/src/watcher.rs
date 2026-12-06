@@ -94,3 +94,88 @@ pub fn watch_quaver_dir(app: &tauri::AppHandle, quaver_dir: &Path) {
         *guard = Some((quaver_dir.to_path_buf(), watcher));
     }
 }
+
+// ---------------------------------------------------------------------------
+// osu! (lazer file store + stable folders)
+// ---------------------------------------------------------------------------
+
+static OSU_WATCHER: OnceLock<Mutex<Option<(Vec<PathBuf>, RecommendedWatcher)>>> = OnceLock::new();
+static OSU_PENDING_PATHS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+/// Cap on queued paths between polls (a skin or beatmap-pack import can touch thousands of files).
+const MAX_PENDING_OSU_PATHS: usize = 20_000;
+
+/// Take the osu! files changed since the last call.
+pub fn take_osu_pending() -> Vec<PathBuf> {
+    let slot = OSU_PENDING_PATHS.get_or_init(|| Mutex::new(Default::default()));
+    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+    g.drain().collect()
+}
+
+/// Watch osu!lazer's `files/` store and osu!stable's `Data/r`, `Replays` and `Songs` folders.
+/// Changed paths are queued for `take_osu_pending` and `"osu-files-changed"` is emitted
+/// (debounced ~1.2 s, so lazer finishes writing a score before it is read).
+pub fn watch_osu_dirs(app: &tauri::AppHandle, lazer: Option<&Path>, stable: Option<&Path>) {
+    let mut targets: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+    if let Some(l) = lazer {
+        targets.push((l.join("files"), RecursiveMode::Recursive));
+        targets.push((l.join("exports"), RecursiveMode::NonRecursive));
+    }
+    if let Some(s) = stable {
+        targets.push((s.join("Data").join("r"), RecursiveMode::NonRecursive));
+        targets.push((s.join("Replays"), RecursiveMode::NonRecursive));
+        targets.push((s.join("Songs"), RecursiveMode::Recursive));
+    }
+    targets.retain(|(p, _)| p.is_dir());
+    let key: Vec<PathBuf> = targets.iter().map(|(p, _)| p.clone()).collect();
+    let slot = OSU_WATCHER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.as_ref().is_some_and(|(k, _)| *k == key) {
+        return;
+    }
+    *guard = None;
+    if targets.is_empty() {
+        return;
+    }
+    let app_handle = app.clone();
+    let pending = Arc::new(AtomicU64::new(0));
+    let Ok(mut watcher) = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let Ok(ev) = res else { return };
+        if !matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any) {
+            return;
+        }
+        let relevant: Vec<PathBuf> = ev
+            .paths
+            .into_iter()
+            .filter(|p| match p.extension().and_then(|e| e.to_str()) {
+                // Lazer store files have no extension; stable uses .osr / .osu.
+                None => true,
+                Some(e) => e.eq_ignore_ascii_case("osr") || e.eq_ignore_ascii_case("osu"),
+            })
+            .collect();
+        if relevant.is_empty() {
+            return;
+        }
+        {
+            let slot = OSU_PENDING_PATHS.get_or_init(|| Mutex::new(Default::default()));
+            let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+            for p in relevant {
+                if g.len() >= MAX_PENDING_OSU_PATHS {
+                    break;
+                }
+                g.insert(p);
+            }
+        }
+        trigger_debounced(&app_handle, &pending, "osu-files-changed", 1200);
+    }) else {
+        return;
+    };
+    let mut watched_any = false;
+    for (p, mode) in &targets {
+        if watcher.watch(p, *mode).is_ok() {
+            watched_any = true;
+        }
+    }
+    if watched_any {
+        *guard = Some((key, watcher));
+    }
+}

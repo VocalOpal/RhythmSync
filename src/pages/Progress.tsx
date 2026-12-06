@@ -60,7 +60,7 @@ export function Progress() {
   const [skillPane, setSkillPane] = useState<"frontier" | "curves" | "learning" | "dimensions">("frontier");
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
 
-  const growthLoad = useLoad(() => api.getGrowth(win), [nav.version, win]);
+  const growthLoad = useLoad(() => api.getGrowth(win, keyCount), [nav.version, win, keyCount]);
   const needCoach = view === "skills" || view === "validation";
   const coachLoad = useLoad(
     () => (needCoach ? api.getTrainingCoach({ key_count: keyCount, read_only: true }).catch(() => null) : Promise.resolve(null)),
@@ -131,6 +131,9 @@ export function Progress() {
             : "No statistically clear change yet.";
   const metricInfo = SESSION_METRICS.find((m) => m.k === metric)!;
   const coach = coachLoad.data;
+  // 4K and 7K are separate skills, so every Progress view shows one key mode at a time.
+  const keyModes = needCoach ? coach?.available_key_counts ?? [] : [...(g?.key_counts ?? [])].sort((a, b) => a - b);
+  const shownKeyCount = needCoach ? coach?.key_count : g?.key_count;
   const drift = coach?.progression?.drift_monitor;
 
   return (
@@ -153,10 +156,10 @@ export function Progress() {
               ))}
             </div>
           )}
-          {(view === "skills" || view === "validation") && coach && coach.available_key_counts.length > 1 && (
+          {keyModes.length > 1 && (
             <div className="seg" role="group" aria-label="Key mode">
-              {coach.available_key_counts.map((kc) => (
-                <button key={kc} type="button" className={coach.key_count === kc ? "on" : ""} onClick={() => setKeyCount(kc)}>
+              {keyModes.map((kc) => (
+                <button key={kc} type="button" className={shownKeyCount === kc ? "on" : ""} onClick={() => setKeyCount(kc)}>
                   {kc}K
                 </button>
               ))}

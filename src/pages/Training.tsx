@@ -169,8 +169,7 @@ export function Training() {
           target_acc: targetAccOverride,
           include_rate_push: true,
           seed,
-        })
-        .catch(() => null),
+        }),
     [nav.version, keyCount, pushBias, targetAccOverride, seed],
   );
   const [busy, setBusy] = useState(false);
@@ -529,7 +528,10 @@ export function Training() {
             </div>
           ) : (
             <div className="callout small row wrap">
-              <span>Adaptive playlists are currently unavailable.</span>
+              <span>
+                {coachLoad.loading ? "Building your playlists…" : "Adaptive playlists are currently unavailable."}
+                {coachLoad.error && <span className="faint"> ({String(coachLoad.error)})</span>}
+              </span>
               <button type="button" className="btn ghost small" disabled={coachLoad.loading} onClick={coachLoad.reload}>Try again</button>
             </div>
           )}
