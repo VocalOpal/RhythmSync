@@ -1,4 +1,4 @@
-// Chart Fingerprint (Map DNA): visual 4K pattern diagrams instead of generic progress bars.
+// Chart Fingerprint (Map DNA): pattern diagrams instead of generic progress bars.
 import type { MapDna, SkillsetShare } from "../lib/api";
 
 interface DiagramSpec {
@@ -146,9 +146,8 @@ export function ChartFingerprint({
       <div className="section-head">
         <h3>Chart fingerprint</h3>
         <span className="grow" />
-        <span className="faint xs mono">
-          {keyCount ?? 4}K{bpm ? ` · ${Math.round(bpm)} BPM` : ""}
-        </span>
+        {keyCount ? <span className="kind-tag mono">{keyCount}K</span> : null}
+        {bpm ? <span className="faint xs mono">{Math.round(bpm)} BPM</span> : null}
       </div>
       <div className="fp-grid">
         {items.slice(0, 5).map((item) => {

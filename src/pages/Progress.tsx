@@ -1,577 +1,336 @@
 import { useMemo, useState } from "react";
 import { DotTrend, SESSION_METRICS, SITTING_METRICS, SessionChart, SittingChart, type SessionMetric, type SittingMetric } from "../charts/charts";
-import { CalibrationProofCard } from "../components/CalibrationProofCard";
 import { QuaverSettingPrompt, type PendingSettingConflict } from "../components/QuaverSettingPrompt";
 import { SkillFrontierBars, SpreadDensityChart, StaminaCurveChart } from "../components/SkillProfileCharts";
-import {
-  CiTrack,
-  Cover,
-  Empty,
-  ErrorNote,
-  KindTag,
-  Loading,
-  SignedTimingGauge,
-  SubNav,
-  TelemetryStrip,
-  VerdictBadge,
-  useLoad,
-  useNav,
-  type ProgressView,
-} from "../components/ui";
-import { api, type ChartProgress, type DimensionTrend, type GrowthComparison, type LatestSitting, type Milestone } from "../lib/api";
+import { CiTrack, Cover, Empty, ErrorNote, Loading, SignedTimingGauge, SubNav, useLoad, useNav, type ProgressView } from "../components/ui";
+import { api, type AbRow, type ChartProgress, type DimensionTrend, type Growth, type GrowthComparison, type LatestSitting, type Milestone, type TrainingCoachResponse } from "../lib/api";
 import { fmtCi, fmtDate, fmtDateTime, fmtMs, fmtNum } from "../lib/format";
 
 const WINDOWS = [5, 10, 20];
+const VERDICTS = { better: "Improved", worse: "Slipped", unclear: "No clear change", not_enough: "Low sample" } as const;
+const SORTS = { gain: "Biggest gain", latest: "Latest played", attempts: "Most played" };
+type ChartSort = keyof typeof SORTS;
+
+function signed(value: number, digits: number) {
+  return (value > 0 ? "+" : value < 0 ? "−" : "") + Math.abs(value).toFixed(digits);
+}
 
 function fmtValue(c: GrowthComparison, v: number | null): string {
   if (v == null) return "—";
-  if (c.key === "accuracy") return `${v.toFixed(1)}%`;
-  if (c.key === "completed") return `${v.toFixed(0)}%`;
-  if (c.key === "spread") return `${v.toFixed(1)} ms`;
-  return `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(0)} ms`;
+  if (c.key === "accuracy") return v.toFixed(1) + "%";
+  if (c.key === "completed") return v.toFixed(0) + "%";
+  if (c.key === "spread") return v.toFixed(1) + " ms";
+  return signed(v, 0) + " ms";
 }
 
 function deltaText(c: GrowthComparison): string {
-  if (c.then == null || c.now == null) return "—";
+  if (c.then == null || c.now == null) return VERDICTS[c.verdict];
   const d = c.now - c.then;
-  if (c.key === "accuracy") return `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(1)} pp`;
-  if (c.key === "completed") return `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(0)} pp`;
-  if (c.key === "spread") return `${d <= 0 ? "−" : "+"}${Math.abs(d).toFixed(1)} ms`;
-  const closer = Math.abs(c.now) < Math.abs(c.then);
-  const diff = Math.abs(Math.abs(c.now) - Math.abs(c.then));
-  return `${closer ? "−" : "+"}${diff.toFixed(0)} ms from 0`;
+  if (c.key === "accuracy") return signed(d, 1) + " pp";
+  if (c.key === "completed") return signed(d, 0) + " pp";
+  if (c.key === "spread") return signed(d, 1) + " ms";
+  return signed(Math.abs(c.now) - Math.abs(c.then), 0) + " ms from center";
 }
 
-const rangeText = (r: [number, number] | null) =>
-  r ? (fmtDate(r[0]) === fmtDate(r[1]) ? fmtDate(r[0]) : `${fmtDate(r[0])} – ${fmtDate(r[1])}`) : "";
+function rangeText(range: [number, number] | null) {
+  if (!range) return "";
+  const start = fmtDate(range[0]);
+  const end = fmtDate(range[1]);
+  return start === end ? start : start + " – " + end;
+}
 
 export function Progress() {
   const nav = useNav();
   const view = nav.views.progress;
-  const setView = (v: ProgressView) => nav.setView("progress", v);
-
   const [win, setWin] = useState(10);
-  const [keyCount, setKeyCount] = useState<number | undefined>(undefined);
-  const defaultMetric = (SESSION_METRICS.some((m) => m.k === nav.settings.progress_dimension)
-    ? nav.settings.progress_dimension
-    : "accuracy") as SessionMetric;
-  const [metric, setMetric] = useState<SessionMetric>(defaultMetric);
+  const [keyCount, setKeyCount] = useState<number>();
+  const [metric, setMetric] = useState<SessionMetric>(() =>
+    SESSION_METRICS.find((item) => item.k === nav.settings.progress_dimension)?.k ?? "accuracy",
+  );
   const [chartSearch, setChartSearch] = useState("");
-  const [skillPane, setSkillPane] = useState<"frontier" | "curves" | "learning" | "dimensions">("frontier");
-  const [expandedRow, setExpandedRow] = useState<string | null>(null);
-
+  const [chartSort, setChartSort] = useState<ChartSort>("gain");
   const growthLoad = useLoad(() => api.getGrowth(win, keyCount), [nav.version, win, keyCount]);
-  const needCoach = view === "skills" || view === "validation";
+  const shownKeyCount = growthLoad.data?.key_count;
+  const needCoach = view === "skills" && Boolean(shownKeyCount) && (growthLoad.data?.total_plays ?? 0) > 0;
   const coachLoad = useLoad(
-    () => (needCoach ? api.getTrainingCoach({ key_count: keyCount, read_only: true }).catch(() => null) : Promise.resolve(null)),
-    [nav.version, keyCount, needCoach],
+    () => needCoach ? api.getTrainingCoach({ key_count: shownKeyCount ?? undefined, read_only: true }) : Promise.resolve(null),
+    [nav.version, shownKeyCount, needCoach],
   );
-  const needProfile = view === "skills" && skillPane === "dimensions";
-  const profileLoad = useLoad(
-    () => (needProfile ? api.getProfile() : Promise.resolve(null)),
-    [nav.version, needProfile],
-  );
-
   const g = growthLoad.data;
-  const filteredCharts = useMemo(() => {
-    if (!g) return [];
-    const q = chartSearch.trim().toLowerCase();
-    if (!q) return g.charts;
-    return g.charts.filter((c) => c.label.toLowerCase().includes(q));
-  }, [g, chartSearch]);
+  const keyModes = g?.key_counts ?? [];
+  const maxWindow = Math.floor((g?.total_plays ?? 0) / 2);
 
-  if (growthLoad.error) return <div className="page-inner"><ErrorNote error={growthLoad.error} /></div>;
+  const filteredCharts = useMemo(() => {
+    const query = chartSearch.trim().toLowerCase();
+    const charts = (g?.charts ?? []).filter((c) => c.label.toLowerCase().includes(query));
+    return charts.sort((a, b) => {
+      if (chartSort === "attempts") return b.attempts.length - a.attempts.length;
+      if (chartSort === "latest") return (b.attempts.at(-1)?.played_at_ms ?? 0) - (a.attempts.at(-1)?.played_at_ms ?? 0);
+      return b.change - a.change;
+    });
+  }, [g, chartSearch, chartSort]);
+  const chartSpan = useMemo(() => {
+    let span = 3;
+    for (const chart of g?.charts ?? []) {
+      for (const attempt of chart.attempts) span = Math.max(span, Math.abs(attempt.accuracy - chart.first));
+    }
+    return span * 1.18;
+  }, [g]);
+
+  if (growthLoad.error) return <div className="page-inner progress-page"><ErrorNote error={growthLoad.error} /></div>;
   if (!g) return <Loading />;
 
   const subItems: { id: ProgressView; label: string; count?: number | null }[] = [
     { id: "trends", label: "Trends" },
-    { id: "sitting", label: "Latest sitting", count: g.latest_sitting?.runs.length ?? null },
+    { id: "sitting", label: "Latest sitting", count: g.latest_sitting?.runs.length || null },
     { id: "charts", label: "Chart comparisons", count: g.charts.length || null },
     { id: "skills", label: "Skill profile" },
-    { id: "validation", label: "Model validation" },
   ];
 
-  if (g.total_plays === 0) {
-    return (
-      <div className="page-inner">
-        <div className="page-header">
-          <div className="page-header-copy">
-            <h1 className="page-title">Progress</h1>
-            <p className="page-sub">Track verified improvement across sessions, repeated charts, and skillsets.</p>
-          </div>
-        </div>
-        <div className="card">
-          <Empty title="No validated plays yet">Sync your Quaver folder to measure real timing and accuracy changes over time.</Empty>
-        </div>
-      </div>
-    );
-  }
-
-  const better = g.comparisons.filter((c) => c.verdict === "better");
-  const worse = g.comparisons.filter((c) => c.verdict === "worse");
-  const dThen = g.difficulty_then;
-  const dNow = g.difficulty_now;
-  const harder = dThen != null && dNow != null && dNow - dThen >= 0.3;
-  const easier = dThen != null && dNow != null && dThen - dNow >= 0.3;
-  const headline =
-    better.length && !worse.length
-      ? easier
-        ? better.length === 1
-          ? `${better[0].label} improved on easier charts.`
-          : "Recent metrics improved on easier charts."
-        : better.length === 1
-          ? `Improvement in ${better[0].label.toLowerCase()}.`
-          : "Clear improvement across metrics."
-      : better.length && worse.length
-        ? "Mixed changes across metrics."
-        : worse.length
-          ? "Recent metrics slipped."
-          : g.comparisons.every((c) => c.verdict === "not_enough")
-            ? "Play a few more charts to compare."
-            : "No statistically clear change yet.";
-  const metricInfo = SESSION_METRICS.find((m) => m.k === metric)!;
-  const coach = coachLoad.data;
-  // 4K and 7K are separate skills, so every Progress view shows one key mode at a time.
-  const keyModes = needCoach ? coach?.available_key_counts ?? [] : [...(g?.key_counts ?? [])].sort((a, b) => a - b);
-  const shownKeyCount = needCoach ? coach?.key_count : g?.key_count;
-  const drift = coach?.progression?.drift_monitor;
-
   return (
-    <div className="page-inner">
-      <div className="page-header">
+    <div className="page-inner progress-page">
+      <header className="page-header">
         <div className="page-header-copy">
           <h1 className="page-title">Progress</h1>
-          <p className="page-sub">
-            {g.total_plays.toLocaleString()} validated plays across {g.sessions.length} sitting{g.sessions.length === 1 ? "" : "s"}.
-            {view === "trends" && ` Comparing first ${g.window} (${rangeText(g.then_range)}) vs latest ${g.window} (${rangeText(g.now_range)}).`}
-          </p>
-        </div>
-        <div className="page-header-actions">
-          {view === "trends" && (
-            <div className="seg" role="group" aria-label="Comparison window size">
-              {WINDOWS.map((w) => (
-                <button key={w} type="button" className={win === w ? "on" : ""} onClick={() => setWin(w)}>
-                  {w} plays
-                </button>
-              ))}
-            </div>
-          )}
-          {keyModes.length > 1 && (
-            <div className="seg" role="group" aria-label="Key mode">
-              {keyModes.map((kc) => (
-                <button key={kc} type="button" className={shownKeyCount === kc ? "on" : ""} onClick={() => setKeyCount(kc)}>
-                  {kc}K
-                </button>
-              ))}
-            </div>
+          {shownKeyCount ? <span className="kind-tag mono" aria-label="Active key mode">{shownKeyCount}K</span> : null}
+          {g.total_plays > 0 && (
+            <p className="page-sub">
+              {g.total_plays.toLocaleString()} validated {g.total_plays === 1 ? "play" : "plays"}
+              {g.sessions.length > 0 && <> across {g.sessions.length} {g.sessions.length === 1 ? "sitting" : "sittings"}</>}
+            </p>
           )}
         </div>
-      </div>
+        {keyModes.length > 1 && (
+          <select className="input" aria-label="Key mode" value={keyCount && keyModes.includes(keyCount) ? keyCount : shownKeyCount ?? ""} onChange={(e) => setKeyCount(Number(e.target.value))}>
+            {keyModes.map((kc) => <option key={kc} value={kc}>{kc}K</option>)}
+          </select>
+        )}
+      </header>
 
-      <SubNav items={subItems} active={view} onSelect={setView} label="Progress views" />
-
-      {/* ============================================================
-          SUB-VIEW 1: TRENDS (Unified Comparison Table + Session Chart)
-          ============================================================ */}
-      {view === "trends" && (
-        <div className="stack" style={{ gap: 20 }}>
-          <section className="band">
-            <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "baseline", gap: 16, marginBottom: 14 }}>
-              <div>
-                <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, letterSpacing: "-0.02em" }}>{headline}</h2>
-                <div className="faint xs" style={{ marginTop: 4 }}>
-                  Verdicts require a 95% confidence interval excluding zero. Click any metric row for the statistical note.
-                </div>
-              </div>
-              {dThen != null && dNow != null && (
-                <div className="meta-line">
-                  <span className="faint">Chart difficulty (Quaver)</span>
-                  <span className="mono">{dThen.toFixed(1)} → {dNow.toFixed(1)}</span>
-                  <span style={{ color: harder ? "var(--pink)" : "var(--text-3)" }}>
-                    {harder ? "(harder now)" : easier ? "(easier now)" : "(similar)"}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="table-scroll">
-              <table className="table metric-table">
-                <thead>
-                  <tr>
-                    <th>Metric</th>
-                    <th className="r">First {g.window}</th>
-                    <th className="r">Latest {g.window}</th>
-                    <th>Direction / Scale</th>
-                    <th className="r">Change</th>
-                    <th>Verdict</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {g.comparisons.map((c) => {
-                    const isOpen = expandedRow === c.key;
-                    return (
-                      <tr
-                        key={c.key}
-                        className="click"
-                        onClick={() => setExpandedRow((cur) => (cur === c.key ? null : c.key))}
-                        title={c.sentence}
-                      >
-                        <td>
-                          <div style={{ fontWeight: 550 }}>{c.label}</div>
-                          {isOpen && <div className="muted xs" style={{ marginTop: 4, maxWidth: 420 }}>{c.sentence}</div>}
-                        </td>
-                        <td className="r mono faint">{fmtValue(c, c.then)}</td>
-                        <td className="r mono" style={{ fontWeight: 600 }}>{fmtValue(c, c.now)}</td>
-                        <td>
-                          {c.key === "bias" ? (
-                            <SignedTimingGauge value={c.now} span={35} width={120} showReadout={false} />
-                          ) : (
-                            <span className="faint xs">
-                              {c.better_when === "higher" ? "higher is better" : "lower is better"}
-                            </span>
-                          )}
-                        </td>
-                        <td className="r mono">{deltaText(c)}</td>
-                        <td><VerdictBadge verdict={c.verdict} /></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section className="band">
-            <div className="section-head">
-              <h2>Session by session</h2>
-              <span className="grow" />
-              <div className="seg" role="group" aria-label="Session chart metric">
-                {SESSION_METRICS.map((m) => (
-                  <button key={m.k} type="button" className={metric === m.k ? "on" : ""} onClick={() => setMetric(m.k)}>
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <SessionChart
-              sessions={g.sessions}
-              metric={metric}
-              onOpen={(s) => {
-                const found = g.sessions.find((x) => x.start_ms === s.start_ms);
-                if (found) nav.go("session", found.best_play_id, "review");
-              }}
-            />
-            <div className="faint xs" style={{ marginTop: 6 }}>
-              One dot per sitting (plays &lt; 90 min apart; larger dot = more plays). {metricInfo.hint[0].toUpperCase() + metricInfo.hint.slice(1)}. Click any dot to open that session's best play.
-            </div>
-          </section>
-
-          <div className="grid progress-summary-grid">
-            <section className="band">
-              <div className="section-head"><h3>Milestones</h3></div>
-              {g.milestones.length === 0 ? (
-                <div className="muted small">Personal bests, first clears, and new grades appear here.</div>
-              ) : (
-                <div className="clean-list">{g.milestones.slice(0, 10).map((m, i) => <MilestoneRow key={i} m={m} />)}</div>
-              )}
-            </section>
-            <section className="band">
-              <div className="section-head"><h3>Recent sittings</h3></div>
-              <div className="table-scroll">
-                <table className="table">
-                  <thead><tr><th>Date</th><th className="r">Plays</th><th className="r">Finished</th><th className="r">Accuracy</th><th className="r">Spread</th></tr></thead>
-                  <tbody>
-                    {[...g.sessions].reverse().slice(0, 10).map((s) => (
-                      <tr key={s.start_ms} className="click" onClick={() => nav.go("session", s.best_play_id, "review")}>
-                        <td className="small">
-                          {fmtDate(s.start_ms)}
-                          {s.gap_days != null && s.gap_days >= 14 && (
-                            <span className="faint xs" style={{ marginLeft: 8 }}>after {Math.round(s.gap_days)}d break</span>
-                          )}
-                        </td>
-                        <td className="r mono">{s.plays}</td>
-                        <td className="r mono">{s.completed}</td>
-                        <td className="r mono">{s.accuracy_median.toFixed(1)}%</td>
-                        <td className="r mono">{s.spread_median != null ? `${s.spread_median.toFixed(1)} ms` : "—"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        </div>
-      )}
-
-      {/* ============================================================
-          SUB-VIEW 2: LATEST SITTING
-          ============================================================ */}
-      {view === "sitting" && (
-        g.latest_sitting ? (
-          <LatestSittingCard sitting={g.latest_sitting} />
-        ) : (
-          <div className="band">
-            <Empty title="No sitting recorded yet" compact>Import a recent Quaver play session to inspect run-by-run progression.</Empty>
-          </div>
-        )
-      )}
-
-      {/* ============================================================
-          SUB-VIEW 3: CHART COMPARISONS (Same chart, then vs now)
-          ============================================================ */}
-      {view === "charts" && (
-        <section className="band">
-          <div className="section-head">
-            <div>
-              <h2>Same chart, then vs now</h2>
-              <p className="muted xs" style={{ margin: "3px 0 0" }}>
-                Beat your first attempt on <b>{g.charts_improved} of {g.charts.length}</b> replayed charts
-                {g.charts_median_change != null && (
-                  <> (median change <span className="mono" style={{ color: g.charts_median_change >= 0 ? "var(--green)" : "var(--red)" }}>
-                    {g.charts_median_change >= 0 ? "+" : ""}{g.charts_median_change.toFixed(1)} pp
-                  </span>)</>
-                )}. Same notes, same difficulty.
-              </p>
-            </div>
-            <span className="grow" />
-            <input
-              className="input"
-              style={{ width: 220 }}
-              placeholder="Filter replayed charts…"
-              value={chartSearch}
-              onChange={(e) => setChartSearch(e.target.value)}
-            />
-          </div>
-          {g.charts.length === 0 ? (
-            <div className="muted small">Replay a chart you've played before and it will appear here.</div>
-          ) : (
-            <div className="chart-rows">
-              <div className="chart-row head faint xs">
-                <span /><span>Chart</span><span>Attempts (hollow = fail/quit)</span><span className="r">First</span><span className="r">Latest</span><span className="r">Best</span><span className="r">Change</span>
-              </div>
-              {filteredCharts.map((c) => <ChartRow key={`${c.chart_id}-${c.rate}`} c={c} />)}
-              {filteredCharts.length === 0 && <div className="faint small" style={{ padding: 16 }}>No replayed charts match "{chartSearch}".</div>}
-            </div>
-          )}
+      {g.total_plays === 0 ? (
+        <section className="progress-zero">
+          <h2 className="progress-headline">No validated plays yet</h2>
+          <p>Connect a game folder and sync your replays to start tracking progress.</p>
+          <button className="btn primary" type="button" onClick={() => nav.goGames()}>Open game settings</button>
+          <dl className="progress-unlocks">
+            <div><dt>Trends</dt><dd>Compare your early and recent accuracy and timing.</dd></div>
+            <div><dt>Latest sitting</dt><dd>See timing changes from one run to the next.</dd></div>
+            <div><dt>Chart comparisons</dt><dd>Track how you improve on charts you replay.</dd></div>
+            <div><dt>Skill profile</dt><dd>See your current playing density and stamina by skill.</dd></div>
+          </dl>
         </section>
-      )}
-
-      {/* ============================================================
-          SUB-VIEW 4: SKILL PROFILE (Frontier, Curves, Learning, Dimensions)
-          ============================================================ */}
-      {view === "skills" && (
-        coachLoad.loading && !coach ? <Loading /> :
-        !coach || coach.model.n_plays === 0 ? (
-          <div className="band">
-            <Empty title="Not enough plays for a skill profile" compact>Sync more validated plays to estimate your continuous 8-skillset frontier.</Empty>
-          </div>
-        ) : (
-          <div className="stack" style={{ gap: 18 }}>
-            <section className="band">
-              <TelemetryStrip
-                items={[
-                  { label: "Current frontier", value: `${coach.model.overall_frontier_nps.toFixed(1)} nps`, sub: `${coach.key_count}K · target ${coach.model.target_acc.toFixed(1)}%` },
-                  { label: "Demonstrated ceiling", value: `${coach.model.overall_ceiling_nps.toFixed(1)} nps`, sub: `${coach.model.n_plays} modelled plays` },
-                  {
-                    label: "Hand balance",
-                    value: coach.model.hand_profile.weaker_hand
-                      ? `${coach.model.hand_profile.weaker_hand} +${(coach.model.hand_profile.hand_gap_ms ?? 0).toFixed(1)} ms`
-                      : "Balanced",
-                    sub: coach.model.is_rusty ? `${Math.round(coach.model.rust_days)}d break · wider uncertainty` : "Split-hand spread comparison",
-                  },
-                  {
-                    label: "Stamina steady",
-                    value: coach.model.stamina.comfortable_length_s > 0 ? `~${Math.round(coach.model.stamina.comfortable_length_s)}s` : "Building",
-                    sub: `Burst ${coach.model.stamina.burst_nps.toFixed(1)} nps · k=${coach.model.stamina.decay_slope_k.toFixed(2)}`,
-                  },
-                ]}
-              />
-            </section>
-
-            <div className="seg" role="tablist" aria-label="Skill profile sections" style={{ alignSelf: "flex-start" }}>
-              <button type="button" role="tab" aria-selected={skillPane === "frontier"} className={skillPane === "frontier" ? "on" : ""} onClick={() => setSkillPane("frontier")}>
-                8-skillset frontier
-              </button>
-              <button type="button" role="tab" aria-selected={skillPane === "curves"} className={skillPane === "curves" ? "on" : ""} onClick={() => setSkillPane("curves")}>
-                Stamina &amp; spread
-              </button>
-              <button type="button" role="tab" aria-selected={skillPane === "learning"} className={skillPane === "learning" ? "on" : ""} onClick={() => setSkillPane("learning")}>
-                Learning &amp; drift
-              </button>
-              <button type="button" role="tab" aria-selected={skillPane === "dimensions"} className={skillPane === "dimensions" ? "on" : ""} onClick={() => setSkillPane("dimensions")}>
-                Detailed measures
-              </button>
-            </div>
-
-            {skillPane === "frontier" && (
-              <section className="band">
-                <div className="section-head">
-                  <h3>8-skillset frontier &amp; ceiling</h3>
-                  <span className="grow" />
-                  <span className="faint xs mono">Shared NPS axis · target {coach.model.target_acc.toFixed(1)}%</span>
+      ) : (
+        <>
+          <SubNav items={subItems} active={view} onSelect={(next) => nav.setView("progress", next)} label="Progress views" />
+          {view === "trends" && <Trends g={g} win={win} maxWindow={maxWindow} setWin={setWin} metric={metric} setMetric={setMetric} />}
+          {view === "sitting" && (
+            g.latest_sitting?.runs.length ? <LatestSittingCard sitting={g.latest_sitting} /> : (
+              <Empty title="No sitting recorded yet" compact>Sync a recent play to see timing and accuracy run by run.</Empty>
+            )
+          )}
+          {view === "charts" && (
+            <section className="progress-section">
+              <div className="progress-section-head">
+                <div>
+                  <h2>Same chart, then vs. now</h2>
+                  {g.charts.length > 0 && (
+                    <p className="progress-note">
+                      You beat your first attempt on <strong>{g.charts_improved} of {g.charts.length}</strong> replayed charts
+                      {g.charts_median_change != null && <> · Median change <span className="mono">{signed(g.charts_median_change, 1)} pp</span></>}.
+                    </p>
+                  )}
                 </div>
-                <SkillFrontierBars
-                  skills={coach.model.skills}
-                  weakestSkill={coach.model.weakest_skill}
-                  strongestSkill={coach.model.strongest_skill}
-                />
-              </section>
-            )}
-
-            {skillPane === "curves" && (
-              <div className="grid progress-summary-grid">
-                <section className="band">
-                  <div className="section-head">
-                    <h3>Stamina curve (density × duration)</h3>
-                    <span className="grow" />
-                    <span className="faint xs mono">{coach.model.stamina.n_plays} clean plays</span>
+                {g.charts.length > 0 && (
+                  <div className="progress-controls">
+                    <input className="input" aria-label="Filter replayed charts" placeholder="Filter charts…" value={chartSearch} onChange={(e) => setChartSearch(e.target.value)} />
+                    <select className="input" aria-label="Sort charts" value={chartSort} onChange={(e) => setChartSort(e.target.value as ChartSort)}>
+                      {Object.entries(SORTS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                    </select>
                   </div>
-                  <StaminaCurveChart curve={coach.model.stamina} height={190} />
-                  <div className="faint xs" style={{ marginTop: 6 }}>
-                    Burst {coach.model.stamina.burst_nps.toFixed(1)} nps · decay slope k = {coach.model.stamina.decay_slope_k.toFixed(2)}.
-                  </div>
-                </section>
-                <section className="band">
-                  <div className="section-head">
-                    <h3>Timing spread vs density</h3>
-                    <span className="grow" />
-                    <span className="faint xs mono">
-                      {coach.model.spread_curve.spread_at_frontier != null ? `${coach.model.spread_curve.spread_at_frontier.toFixed(1)} ms @ frontier` : "continuous fit"}
-                    </span>
-                  </div>
-                  <SpreadDensityChart curve={coach.model.spread_curve} height={190} />
-                  <div className="faint xs" style={{ marginTop: 6 }}>
-                    Continuous quantile fit
-                    {coach.model.spread_curve.nps_at_20ms != null && <> · crosses 20 ms MAD near <span className="mono">{coach.model.spread_curve.nps_at_20ms.toFixed(1)} nps</span></>}.
-                  </div>
-                </section>
+                )}
               </div>
-            )}
-
-            {skillPane === "learning" && coach.progression && (
-              <section className="band">
-                <div className="section-head">
-                  <h3>How you're learning</h3>
-                  <span className="grow" />
-                  <KindTag k={coach.progression.transfer.evidence_level} />
-                </div>
-                <p className="muted small" style={{ margin: "0 0 14px", lineHeight: 1.5 }}>{coach.progression.headline}</p>
-                {drift && drift.status !== "insufficient_data" && (
-                  <div className="open-section" style={{ paddingTop: 12, paddingBottom: 12 }}>
-                    <div className="row wrap" style={{ gap: 8, marginBottom: 4 }}>
-                      <b>Unfamiliar chart accuracy</b>
-                      <span className="state-tag">
-                        {drift.status === "stable" ? "Stable" : drift.status === "upward_drift" ? "Upward drift" : "Downward drift"}
-                      </span>
-                      <span className="grow" />
-                      <KindTag k={drift.evidence_level} />
-                    </div>
-                    <div className="muted small">{drift.summary}</div>
+              {g.charts.length === 0 ? (
+                <Empty title="No repeated charts yet" compact>Replay one of your charts at the same rate to unlock a comparison.</Empty>
+              ) : filteredCharts.length === 0 ? (
+                <Empty title="No matching charts" compact>Try another song or difficulty name.</Empty>
+              ) : (
+                <>
+                  <p className="progress-legend"><span className="progress-dashed" /> First-attempt baseline <span className="progress-hollow" /> Incomplete attempt</p>
+                  <div className="progress-chart-list">
+                    {filteredCharts.map((c) => <ChartRow key={c.chart_id + "-" + c.rate} c={c} span={chartSpan} />)}
                   </div>
-                )}
-                <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 14 }}>
-                  {coach.progression.insights.filter((ins) => ins.key !== "sitting_drift" || !drift).map((ins) => (
-                    <div key={ins.key} className="insight observation">
-                      <div className="row" style={{ gap: 6, marginBottom: 4 }}>
-                        <b style={{ fontWeight: 550, fontSize: 13.5 }}>{ins.title}</b>
-                        <span className="grow" />
-                        <KindTag k={ins.evidence_level} />
-                      </div>
-                      <p>{ins.detail}</p>
-                    </div>
-                  ))}
-                </div>
-                {coach.progression.weakness_resolutions.length > 0 && (
-                  <div className="open-section" style={{ marginTop: 14 }}>
-                    <h3 style={{ margin: "0 0 8px", fontSize: 14 }}>Weakness resolutions</h3>
-                    <div className="stack" style={{ gap: 8 }}>
-                      {coach.progression.weakness_resolutions.map((wr) => (
-                        <div key={wr.skill} className="row wrap" style={{ gap: 8, fontSize: 12.5 }}>
-                          <strong>{wr.label}</strong>
-                          <span className="state-tag">{wr.status.replace("_", " ")}</span>
-                          <KindTag k={wr.evidence_level} />
-                          <span className="muted">{wr.detail}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </section>
-            )}
-
-            {skillPane === "dimensions" && (
-              profileLoad.loading && !profileLoad.data ? <Loading /> : (
-                <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(420px, 1fr))" }}>
-                  {(profileLoad.data?.dimensions ?? []).filter((d) => d.points.length > 0).map((d) => (
-                    <DimensionCard key={d.key} d={d} />
-                  ))}
-                </div>
-              )
-            )}
-          </div>
-        )
-      )}
-
-      {/* ============================================================
-          SUB-VIEW 5: MODEL VALIDATION (Single dedicated owner)
-          ============================================================ */}
-      {view === "validation" && (
-        coachLoad.loading && !coach ? <Loading /> :
-        coach ? (
-          <CalibrationProofCard
-            report={coach.model.calibration}
-            liveSummary={coach.live_predictions}
-            onOpenPlay={(id) => nav.go("session", id, "review")}
-          />
-        ) : (
-          <div className="band">
-            <Empty title="Model validation unavailable" compact>Play a few validated charts to run walk-forward out-of-sample checks.</Empty>
-          </div>
-        )
+                </>
+              )}
+            </section>
+          )}
+          {view === "skills" && (coachLoad.data && coachLoad.data.key_count !== shownKeyCount && !coachLoad.error
+            ? <Loading /> : <SkillProfile key={shownKeyCount} coachLoad={coachLoad} />)}
+        </>
       )}
     </div>
   );
 }
 
-function ChartRow({ c }: { c: ChartProgress }) {
+function Trends({
+  g, win, maxWindow, setWin, metric, setMetric,
+}: {
+  g: Growth; win: number; maxWindow: number; setWin: (value: number) => void;
+  metric: SessionMetric; setMetric: (value: SessionMetric) => void;
+}) {
   const nav = useNav();
-  if (c.attempts.length === 0) return null;
-  const accs = c.attempts.map((a) => a.accuracy);
-  let minA = Infinity, maxA = -Infinity;
-  for (const v of accs) { if (v < minA) minA = v; if (v > maxA) maxA = v; }
-  const lo = minA - 3, hi = maxA + 3;
-  const W = 210, H = 34;
-  const x = (i: number) => 6 + (c.attempts.length === 1 ? 0.5 : i / (c.attempts.length - 1)) * (W - 12);
-  const y = (v: number) => 4 + (1 - (v - lo) / Math.max(1, hi - lo)) * (H - 8);
-  const latest = c.attempts[c.attempts.length - 1];
+  const better = g.comparisons.filter((c) => c.verdict === "better");
+  const worse = g.comparisons.some((c) => c.verdict === "worse");
+  const dThen = g.difficulty_then;
+  const dNow = g.difficulty_now;
+  const shift = dThen == null || dNow == null ? null : dNow - dThen;
+  const harder = shift != null && shift >= 0.3;
+  const easier = shift != null && shift <= -0.3;
+  const needMore = Math.max(0, 2 * WINDOWS[0] - g.total_plays);
+  const hasComparison = g.window > 0 && g.comparisons.length > 0;
+  let headline = "No clear change yet";
+  if (needMore) headline = "Play " + needMore + " more " + (needMore === 1 ? "chart" : "charts") + " to compare";
+  else if (!hasComparison || g.comparisons.every((c) => c.verdict === "not_enough")) headline = "Still building a baseline";
+  else if (better.length && worse) headline = "Mixed changes across metrics";
+  else if (worse) headline = "Recent metrics slipped";
+  else if (better.length === 1) headline = better[0].label + " improved";
+  else if (better.length) headline = "Clear improvement across metrics";
+
+  const metricInfo = SESSION_METRICS.find((m) => m.k === metric)!;
   return (
-    <div className="chart-row click" onClick={() => nav.go("session", latest.play_id, "review")}>
-      <Cover play={{ background_path: c.background_path, title: c.label, key_count: null }} size={36} />
-      <div style={{ minWidth: 0 }}>
-        <div className="ellipsis" style={{ fontWeight: 500 }}>{c.label}</div>
-        <div className="faint xs">
-          {c.attempts.length} attempts · {fmtDate(c.attempts[0].played_at_ms)} → {fmtDate(latest.played_at_ms)}
-          {c.bias_first != null && c.bias_latest != null && <> · bias <span className="mono">{fmtMs(c.bias_first)} → {fmtMs(c.bias_latest)}</span></>}
-          {c.spread_first != null && c.spread_latest != null && <> · MAD <span className="mono">{c.spread_first.toFixed(0)} → {c.spread_latest.toFixed(0)} ms</span></>}
+    <div className="progress-flow">
+      <section className="progress-section">
+        <div className="progress-section-head progress-hero">
+          <div className="progress-verdict">
+            <h2 className="progress-headline">{headline}</h2>
+            {hasComparison && dThen != null && dNow != null && (
+              <div className="progress-difficulty">
+                <span>{harder ? "Harder charts now" : easier ? "Easier charts now" : "Similar chart difficulty"}</span>
+                <span className="mono">{dThen.toFixed(1)} → {dNow.toFixed(1)}</span>
+              </div>
+            )}
+          </div>
+          <div className="progress-window">
+            <div className="seg" role="group" aria-label="Comparison window size">
+              {WINDOWS.map((w) => (
+                <button key={w} type="button" disabled={w > maxWindow} aria-pressed={g.window === w} className={g.window === w ? "on" : ""} onClick={() => setWin(w)}>
+                  {w} plays
+                </button>
+              ))}
+            </div>
+            {g.window > 0 && g.window < win && <span className="progress-note">Using {g.window} (max for your plays)</span>}
+          </div>
         </div>
+
+        {hasComparison ? (
+          <>
+            <div className="progress-window-key">
+              <span><b>First {g.window}</b> {rangeText(g.then_range)}</span>
+              <span><b>Latest {g.window}</b> {rangeText(g.now_range)}</span>
+            </div>
+            <ul className="progress-metrics">
+              {g.comparisons.map((c) => (
+                <li key={c.key} className="progress-metric">
+                  <div className="progress-metric-copy">
+                    <strong>{c.label}</strong>
+                    <p>{c.sentence}</p>
+                  </div>
+                  <div className="progress-metric-values">
+                    <span className="progress-pair mono"><span>{fmtValue(c, c.then)}</span><span aria-hidden="true">→</span><b>{fmtValue(c, c.now)}</b></span>
+                    {c.key === "bias" && c.now != null && <SignedTimingGauge value={c.now} span={35} width={82} showReadout={false} />}
+                  </div>
+                  <span className={"progress-delta " + c.verdict} title={VERDICTS[c.verdict]}>
+                    <span className="mono">{deltaText(c)}</span>
+                    {c.then != null && c.now != null && <span>{VERDICTS[c.verdict]}</span>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="progress-note">Verdicts require a 95% confidence interval that excludes zero and additional checks for small samples.</p>
+          </>
+        ) : (
+          <p className="progress-note">Trends compare two separate groups of at least five validated plays.</p>
+        )}
+      </section>
+
+      <section className="progress-section">
+        <div className="progress-section-head">
+          <div>
+            <h2>Session by session</h2>
+            <p className="progress-legend"><span className="progress-dot-size" /> Larger dots mean more plays</p>
+          </div>
+          <select className="input" aria-label="Session chart metric" value={metric} onChange={(e) => setMetric(e.target.value as SessionMetric)}>
+            {SESSION_METRICS.map((m) => <option key={m.k} value={m.k}>{m.label}</option>)}
+          </select>
+        </div>
+        <SessionChart sessions={g.sessions} metric={metric} firstRange={g.then_range} latestRange={g.now_range} windowSize={g.window}
+          onOpen={(s) => nav.go("session", s.best_play_id, "review")} />
+        <p className="progress-note">{metricInfo.hint[0].toUpperCase() + metricInfo.hint.slice(1)}. Select a dot to review that sitting’s best play.</p>
+      </section>
+
+      <div className="progress-split">
+        <section className="progress-section">
+          <h2>Milestones</h2>
+          {g.milestones.length === 0 ? <p className="progress-note">Personal bests, first clears, and new grades appear here.</p> : (
+            <div>{g.milestones.slice(0, 10).map((m, i) => <MilestoneRow key={i} m={m} />)}</div>
+          )}
+        </section>
+        <section className="progress-section">
+          <h2>Recent sittings</h2>
+          {g.sessions.length === 0 ? <p className="progress-note">No sittings recorded yet.</p> : (
+            <div className="progress-list">
+              {[...g.sessions].reverse().slice(0, 10).map((s) => (
+                <button className="progress-row-button progress-session" type="button" key={s.start_ms} onClick={() => nav.go("session", s.best_play_id, "review")}>
+                  <span><strong>{fmtDate(s.start_ms)}</strong><span className="progress-note">{s.completed} of {s.plays} finished{s.gap_days != null && s.gap_days >= 14 ? " · After a " + Math.round(s.gap_days) + "-day break" : ""}</span></span>
+                  <span className="mono">{s.accuracy_median.toFixed(1)}%{s.spread_median != null && <span className="progress-note mono">{s.spread_median.toFixed(1)} ms spread</span>}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
       </div>
-      <svg width={W} height={H}>
-        <polyline points={c.attempts.map((a, i) => `${x(i)},${y(a.accuracy)}`).join(" ")} fill="none" stroke="var(--violet)" strokeWidth="1.5" opacity=".7" />
+    </div>
+  );
+}
+
+function ChartRow({ c, span }: { c: ChartProgress; span: number }) {
+  const nav = useNav();
+  const first = c.attempts[0];
+  const latest = c.attempts.at(-1);
+  if (!first || !latest) return null;
+  const changes = c.attempts.map((a) => a.accuracy - c.first);
+  const x = (i: number) => 6 + i / Math.max(1, c.attempts.length - 1) * 148;
+  const y = (change: number) => 20 - change / span * 15;
+  return (
+    <button type="button" className="progress-row-button progress-chart-row" onClick={() => nav.go("session", latest.play_id, "review")}>
+      <span className="progress-chart-title">
+        <Cover play={{ background_path: c.background_path, title: c.label, key_count: null }} size={40} />
+        <span>
+          <strong>{c.label}</strong>
+          <span className="progress-note">{c.attempts.length} attempts · {fmtDate(first.played_at_ms)} → {fmtDate(latest.played_at_ms)}</span>
+          {(c.bias_first != null && c.bias_latest != null || c.spread_first != null && c.spread_latest != null) && (
+            <span className="progress-note">
+              {c.bias_first != null && c.bias_latest != null && <>Bias <span className="mono">{fmtMs(c.bias_first)} → {fmtMs(c.bias_latest)}</span></>}
+              {c.bias_first != null && c.bias_latest != null && c.spread_first != null && c.spread_latest != null && " · "}
+              {c.spread_first != null && c.spread_latest != null && <>Spread <span className="mono">{c.spread_first.toFixed(0)} → {c.spread_latest.toFixed(0)} ms</span></>}
+            </span>
+          )}
+        </span>
+      </span>
+      <svg className="progress-sparkline" viewBox="0 0 160 40" aria-label="Accuracy relative to first attempt" role="img">
+        <line x1="0" x2="160" y1={y(0)} y2={y(0)} className="progress-event-line" />
+        <polyline points={changes.map((change, i) => [x(i), y(change)].join(",")).join(" ")} fill="none" stroke="var(--violet)" strokeWidth="1.5" />
         {c.attempts.map((a, i) => (
-          <circle key={i} cx={x(i)} cy={y(a.accuracy)} r={3.4} fill={a.completed ? "var(--violet)" : "var(--ink-1)"} stroke="var(--violet)" strokeWidth="1.5">
-            <title>{`${fmtDate(a.played_at_ms)}: ${a.accuracy.toFixed(2)}%${a.completed ? "" : " (failed or quit)"}`}</title>
+          <circle key={a.play_id} cx={x(i)} cy={y(changes[i])} r={a === latest ? 3.7 : 2.8} fill={a.completed ? "var(--violet)" : "var(--ink-1)"} stroke="var(--violet)" strokeWidth="1.4">
+            <title>{fmtDate(a.played_at_ms) + " · " + a.accuracy.toFixed(2) + "%" + (a.completed ? "" : " · Incomplete")}</title>
           </circle>
         ))}
       </svg>
-      <span className="r mono faint">{c.first.toFixed(1)}%</span>
-      <span className="r mono">{c.latest.toFixed(1)}%</span>
-      <span className="r mono">{c.best.toFixed(1)}%</span>
-      <span className="r">
-        <span className="delta" style={{ color: c.change > 0 ? "var(--green)" : c.change < 0 ? "var(--red)" : "var(--text-3)" }}>
-          {c.change > 0 ? "+" : c.change < 0 ? "−" : ""}{Math.abs(c.change).toFixed(1)}
-        </span>
+      <span className="progress-chart-readout">
+        <span className="progress-note">First → Latest · Best</span>
+        <span className="progress-pair mono"><span>{c.first.toFixed(1)}%</span><span>→</span><b>{c.latest.toFixed(1)}%</b><span>·</span><span>{c.best.toFixed(1)}%</span></span>
       </span>
-    </div>
+      <span className={"progress-delta mono " + (c.change > 0 ? "better" : c.change < 0 ? "worse" : "unclear")}>{signed(c.change, 1)} pp</span>
+    </button>
   );
 }
 
@@ -580,52 +339,129 @@ const M_ICON: Record<Milestone["kind"], string> = { chart_best: "★", first_cle
 function MilestoneRow({ m }: { m: Milestone }) {
   const nav = useNav();
   return (
-    <div className="milestone click" onClick={() => nav.go("session", m.play_id, "review")}>
-      <span className={`m-icon ${m.kind}`}>{M_ICON[m.kind]}</span>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <div className="ellipsis" style={{ fontWeight: 500 }}>{m.title}</div>
-        <div className="faint xs">{m.detail}</div>
+    <button type="button" className="progress-row-button progress-milestone" onClick={() => nav.go("session", m.play_id, "review")}>
+      <span className={"m-icon " + m.kind}>{M_ICON[m.kind]}</span>
+      <span><strong>{m.title}</strong><span className="progress-note">{m.detail}</span></span>
+      <span className="progress-note">{fmtDate(m.played_at_ms)}</span>
+    </button>
+  );
+}
+
+type CoachLoad = ReturnType<typeof useLoad<TrainingCoachResponse | null>>;
+
+function SkillProfile({ coachLoad }: { coachLoad: CoachLoad }) {
+  const [showMeasures, setShowMeasures] = useState(false);
+  if (coachLoad.error) {
+    return (
+      <section className="progress-section">
+        <h2>Couldn’t load the skill profile</h2>
+        <ErrorNote error={coachLoad.error} />
+        <button type="button" className="btn small" onClick={coachLoad.reload}>Try again</button>
+      </section>
+    );
+  }
+  if (!coachLoad.data && coachLoad.loading) return <Loading />;
+  const coach = coachLoad.data;
+  if (!coach?.model.n_plays) {
+    return <Empty title="Not enough plays for a skill profile" compact>Play more full charts to estimate your density, stamina, and timing by skill.</Empty>;
+  }
+  const { model, progression } = coach;
+  const drift = progression?.drift_monitor;
+  const summary = [
+    { label: "Current frontier", value: model.overall_frontier_nps.toFixed(1) + " nps", note: coach.key_count + "K · Target " + model.target_acc.toFixed(1) + "%" },
+    { label: "Demonstrated ceiling", value: model.overall_ceiling_nps.toFixed(1) + " nps", note: model.n_plays + " modelled plays" },
+    { label: "Hand balance", value: model.hand_profile.weaker_hand ? model.hand_profile.weaker_hand + " +" + (model.hand_profile.hand_gap_ms ?? 0).toFixed(1) + " ms" : "Balanced", note: model.is_rusty ? Math.round(model.rust_days) + "-day break · Wider uncertainty" : "Timing spread between hands" },
+    { label: "Steady stamina", value: model.stamina.comfortable_length_s > 0 ? "≈" + Math.round(model.stamina.comfortable_length_s) + " s" : "Building", note: "Burst " + model.stamina.burst_nps.toFixed(1) + " nps" },
+  ];
+  return (
+    <div className="progress-flow">
+      <section className="progress-section">
+        <div className="progress-section-head">
+          <div><h2>Skill frontier</h2><p className="progress-note">Playable density in notes per second at your target accuracy.</p></div>
+        </div>
+        <dl className="progress-skill-summary">
+          {summary.map((item) => <div key={item.label}><dt>{item.label}</dt><dd className="mono">{item.value}</dd><dd className="progress-note">{item.note}</dd></div>)}
+        </dl>
+        <SkillFrontierBars skills={model.skills} weakestSkill={model.weakest_skill} strongestSkill={model.strongest_skill} />
+      </section>
+      <div className="progress-split">
+        <section className="progress-section">
+          <h2>Stamina by duration</h2>
+          <p className="progress-note">{model.stamina.n_plays} supporting plays · Dashed line shows the model fit</p>
+          <StaminaCurveChart curve={model.stamina} height={190} />
+        </section>
+        <section className="progress-section">
+          <h2>Timing spread by density</h2>
+          <p className="progress-note">
+            {model.spread_curve.spread_at_frontier != null ? model.spread_curve.spread_at_frontier.toFixed(1) + " ms at your frontier" : "Timing spread (MAD)"}
+            {model.spread_curve.nps_at_20ms != null && <> · Reaches 20 ms near {model.spread_curve.nps_at_20ms.toFixed(1)} nps</>}
+          </p>
+          <SpreadDensityChart curve={model.spread_curve} height={190} />
+        </section>
       </div>
-      <span className="faint xs">{fmtDate(m.played_at_ms)}</span>
+      <div>
+        <details className="progress-disclosure">
+          <summary>Learning &amp; drift</summary>
+          {progression ? (
+            <div className="progress-list">
+              <p>{progression.headline}</p>
+              {drift && drift.status !== "insufficient_data" && (
+                <div><strong>Unfamiliar chart accuracy · {drift.status === "stable" ? "Stable" : drift.status === "upward_drift" ? "Trending up" : "Trending down"}</strong><p className="progress-note">{drift.summary}</p></div>
+              )}
+              {progression.insights.filter((ins) => ins.key !== "sitting_drift" || !drift || drift.status === "insufficient_data").map((ins) => (
+                <div key={ins.key}><strong>{ins.title}</strong><p className="progress-note">{ins.detail}</p></div>
+              ))}
+              {progression.weakness_resolutions.map((wr) => (
+                <div key={wr.skill}><strong>{wr.label} · {wr.status.replaceAll("_", " ")}</strong><p className="progress-note">{wr.detail}</p></div>
+              ))}
+            </div>
+          ) : <p className="progress-note">Learning trends need more varied plays. Try a mix of familiar and new charts.</p>}
+        </details>
+        <details className="progress-disclosure" onToggle={(e) => { if (e.currentTarget.open) setShowMeasures(true); }}>
+          <summary>Detailed measures</summary>
+          {showMeasures && <DetailedMeasures />}
+        </details>
+      </div>
     </div>
   );
 }
 
-function DimensionCard({ d }: { d: DimensionTrend }) {
+function DetailedMeasures() {
   const nav = useNav();
-  const pts = d.points.map((p) => ({ x: p.played_at_ms, y: p.value, label: `${p.chart_label} · ${fmtDate(p.played_at_ms)} · n=${p.n}` }));
+  const profile = useLoad(api.getProfile, [nav.version]);
+  if (profile.error) return <ErrorNote error={profile.error} />;
+  if (profile.loading && !profile.data) return <Loading />;
+  const dimensions = (profile.data?.dimensions ?? []).filter((d) => d.points.length > 0);
+  return dimensions.length ? (
+    <>
+      <p className="progress-note">Measures include all key modes.</p>
+      <div className="progress-split">{dimensions.map((d) => <DimensionRow key={d.key} d={d} />)}</div>
+    </>
+  ) : <p className="progress-note">No detailed measures yet. They’ll appear as more replays contain measurable patterns.</p>;
+}
+
+function DimensionRow({ d }: { d: DimensionTrend }) {
+  const nav = useNav();
+  const pts = d.points.map((p) => ({ x: p.played_at_ms, y: p.value, label: p.chart_label + " · " + fmtDate(p.played_at_ms) + " · n=" + p.n }));
+  const value = (v: number | null) => v != null ? fmtNum(v) + " " + d.unit : "—";
   return (
-    <div className="band">
-      <div className="row" style={{ alignItems: "flex-start" }}>
-        <div style={{ flex: 1 }}>
-          <h3 style={{ margin: 0, fontWeight: 550 }}>{d.label}</h3>
-          <div className="faint xs" style={{ marginTop: 3 }}>{d.description} Lower is better.</div>
-        </div>
-        <KindTag k="measured" />
-      </div>
-      <TelemetryStrip
-        compact
-        items={[
-          { label: "Earlier median", value: d.earlier_median != null ? `${fmtNum(d.earlier_median)} ${d.unit}` : "—" },
-          { label: "Last 30 days", value: d.recent_median != null ? `${fmtNum(d.recent_median)} ${d.unit}` : "—" },
-        ]}
-      />
-      <div style={{ marginTop: 10 }}>
-        <DotTrend points={pts} unit={` ${d.unit}`} />
-      </div>
+    <div className="progress-section">
+      <h3>{d.label}</h3>
+      <p className="progress-note">{d.description} Lower is better.</p>
+      <p className="progress-note">Earlier <b className="mono">{value(d.earlier_median)}</b> · Last 30 days <b className="mono">{value(d.recent_median)}</b></p>
+      <DotTrend points={pts} unit={" " + d.unit} />
       {d.change && (
-        <div style={{ marginTop: 8 }}>
+        <>
           <CiTrack ci={d.change} span={Math.max(5, Math.abs(d.change.lo) * 1.4, Math.abs(d.change.hi) * 1.4)} />
-          <div className="faint xs">Change: {fmtCi(d.change, d.unit)}</div>
-        </div>
+          <p className="progress-note">Change {fmtCi(d.change, d.unit)}</p>
+        </>
       )}
-      <div className="small muted" style={{ marginTop: 8 }}>{d.verdict}</div>
-      <button type="button" className="btn ghost small" style={{ marginTop: 6, marginLeft: -10 }} onClick={() => nav.go("session", d.points[d.points.length - 1].play_id, "review")}>
-        Open latest play
-      </button>
+      <p className="progress-note">{d.verdict}</p>
+      <button type="button" className="btn ghost small" onClick={() => nav.go("session", d.points[d.points.length - 1].play_id, "review")}>Open latest play</button>
     </div>
   );
 }
+
 
 function LatestSittingCard({ sitting }: { sitting: LatestSitting }) {
   const nav = useNav();
@@ -662,83 +498,79 @@ function LatestSittingCard({ sitting }: { sitting: LatestSitting }) {
   };
 
   return (
-    <section className="band">
-      <div className="row wrap" style={{ alignItems: "flex-start", gap: 12 }}>
-        <div style={{ flex: 1, minWidth: 260 }}>
-          <div className="meta-line" style={{ marginBottom: 4 }}>
-            <KindTag k="measured" />
-            <span>{fmtDateTime(sitting.start_ms)}</span>
-            <span className="sep">·</span>
-            <span className="mono">{sitting.runs.length} {sitting.runs.length === 1 ? "play" : "plays"}</span>
-          </div>
-          <h2 style={{ margin: "4px 0", fontSize: 20, fontWeight: 600 }}>{sitting.headline}</h2>
-          {sitting.subheadline && <div className="muted small">{sitting.subheadline}</div>}
+    <section className="progress-section progress-sitting">
+      <header className="progress-section-head">
+        <div>
+          <p className="progress-note">{fmtDateTime(sitting.start_ms)} · {sitting.runs.length} {sitting.runs.length === 1 ? "play" : "plays"}</p>
+          <h2 className="progress-headline">{sitting.headline}</h2>
+          {sitting.subheadline && <p className="progress-note">{sitting.subheadline}</p>}
         </div>
-        <div className="seg" role="group" aria-label="Sitting metric">
-          {SITTING_METRICS.map((m) => (
-            <button key={m.k} type="button" className={metric === m.k ? "on" : ""} onClick={() => setMetric(m.k)}>
-              {m.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div style={{ marginTop: 14 }}>
-        <SittingChart runs={sitting.runs} dividers={sitting.dividers} metric={metric} height={240} onOpen={(id) => nav.go("session", id, "review")} />
-      </div>
-
-      {sitting.fatigue_nudge && (
-        <div className="callout small" style={{ marginTop: 12 }}>{sitting.fatigue_nudge}</div>
-      )}
+      </header>
 
       {sitting.fps_warning && (
-        <div className="callout warn small row wrap" style={{ marginTop: 12, gap: 12 }}>
-          <span style={{ flex: 1 }}>{sitting.fps_warning}</span>
-          <button type="button" className="btn small" disabled={fixingFps} onClick={() => void fixTiming()}>
-            {fixingFps ? "Applying…" : isAudioClock ? "Enable Smooth Timing" : "Set Quaver FPS → 1000"}
+        <div className="progress-warning" role="status">
+          <span>{sitting.fps_warning}</span>
+          <button type="button" className="btn small" disabled={fixingFps || fpsConflict != null} onClick={() => void fixTiming()}>
+            {fixingFps ? "Applying…" : isAudioClock ? "Enable Smooth Timing" : "Set Quaver FPS to 1000"}
           </button>
         </div>
       )}
-      {fpsConflict && (
-        <div style={{ marginTop: 10 }}>
-          <QuaverSettingPrompt conflict={fpsConflict} onDone={() => setFpsConflict(null)} />
+      {fpsConflict && <QuaverSettingPrompt conflict={fpsConflict} onDone={() => setFpsConflict(null)} />}
+
+      <div className="progress-section-head progress-plot-controls">
+        <div>
+          <h3>Run by run</h3>
+          <p className="progress-legend">
+            {metric === "bias" && <><span className="progress-target" /> ±10 ms target</>}
+            {sitting.dividers.length > 0 && <><span className="progress-dashed" /> Setting change</>}
+            {sitting.runs.some((r) => r.is_pb) && <span className="progress-note">PB = Personal best</span>}
+          </p>
         </div>
-      )}
+        <div className="seg" role="group" aria-label="Sitting metric">
+          {SITTING_METRICS.map((m) => (
+            <button key={m.k} type="button" aria-pressed={metric === m.k} className={metric === m.k ? "on" : ""} onClick={() => setMetric(m.k)}>{m.label}</button>
+          ))}
+        </div>
+      </div>
+      <SittingChart runs={sitting.runs} dividers={sitting.dividers} metric={metric} height={260} onOpen={(id) => nav.go("session", id, "review")} />
+      {sitting.fatigue_nudge && <p className="progress-note">{sitting.fatigue_nudge}</p>}
 
       {(sitting.ab_cards.length > 0 || sitting.skill_wins.length > 0) && (
-        <div className="grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 14, marginTop: 16 }}>
-          {sitting.ab_cards.map((card, i) => (
-            <div key={i} className="compare-tile click" onClick={() => nav.go("session", card.play_id_after, "review")}>
-              <div className="faint xs">{card.eyebrow}</div>
-              <div style={{ fontWeight: 600, fontSize: 14.5, margin: "2px 0 8px" }}>{card.title}</div>
-              {card.rows.map((r, ri) => (
-                <div key={ri} className="row" style={{ justifyContent: "space-between", padding: "4px 0", borderTop: ri ? "1px solid var(--line)" : undefined }}>
-                  <span className="faint small">{r.label}</span>
-                  <span className="mono small">
-                    <span className="faint">{r.before}</span> <span className="faint">→</span>{" "}
-                    <b style={{ fontWeight: 600, color: r.improved ? "var(--green)" : "var(--text)" }}>{r.after}</b>
-                  </span>
-                </div>
-              ))}
-            </div>
-          ))}
-          {sitting.skill_wins.length > 0 && (
-            <div className="compare-tile">
-              <div className="faint xs">Same-chart wins vs prior runs</div>
-              <div style={{ fontWeight: 600, fontSize: 14.5, margin: "2px 0 8px" }}>What improved this sitting</div>
-              {sitting.skill_wins.map((w, wi) => (
-                <div key={wi} className="row" style={{ justifyContent: "space-between", padding: "4px 0", borderTop: wi ? "1px solid var(--line)" : undefined }}>
-                  <span className="faint small">{w.label}</span>
-                  <span className="mono small">
-                    <span className="faint">{w.before}</span> <span className="faint">→</span>{" "}
-                    <b style={{ fontWeight: 600, color: "var(--green)" }}>{w.after}</b>
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <section className="progress-section progress-sitting-comparisons">
+          <h3>Sitting comparisons</h3>
+          <div className="progress-split">
+            {sitting.ab_cards.map((card, i) => (
+              <button key={i} type="button" className="progress-ab progress-row-button" onClick={() => nav.go("session", card.play_id_after, "review")}>
+                <span className="progress-note">{card.eyebrow}</span>
+                <span className="progress-ab-link">{card.title} <span aria-hidden="true">↗</span></span>
+                <SittingChanges rows={card.rows} />
+              </button>
+            ))}
+            {sitting.skill_wins.length > 0 && (
+              <div className="progress-ab">
+                <h4>Same-chart gains</h4>
+                <SittingChanges rows={sitting.skill_wins} />
+              </div>
+            )}
+          </div>
+        </section>
       )}
     </section>
+  );
+}
+
+function SittingChanges({ rows }: { rows: AbRow[] }) {
+  return (
+    <span className="progress-ab-values">
+      {rows.map((row, i) => (
+        <span key={i}>
+          <span>{row.label}</span>
+          <span className="progress-pair mono">
+            <span>{row.before}</span><span>→</span>
+            <b className={row.improved ? "progress-improved" : undefined}>{row.after}</b>
+          </span>
+        </span>
+      ))}
+    </span>
   );
 }

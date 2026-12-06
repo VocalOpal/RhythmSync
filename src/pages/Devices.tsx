@@ -50,10 +50,10 @@ function profileFromSnapshot(sys: SystemSnapshot): Device {
   };
 }
 
-export function Devices() {
+export function Devices({ embedded = false }: { embedded?: boolean }) {
   const nav = useNav();
-  const view = nav.views.devices;
-  const setView = (v: DevicesView) => nav.setView("devices", v);
+  const view = nav.devicesView;
+  const setView = (v: DevicesView) => nav.setDevicesView(v);
 
   const { data, error } = useLoad(() => Promise.all([api.appInfo(), api.listDevices(), api.listQuaverClips(), api.osuInfo()]), [nav.version]);
   const sysLoad = useLoad(
@@ -64,7 +64,7 @@ export function Devices() {
   const [busy, setBusy] = useState(false);
   const [fpsConflict, setFpsConflict] = useState<PendingSettingConflict | null>(null);
 
-  if (error) return <div className="page-inner"><ErrorNote error={error} /></div>;
+  if (error) return embedded ? <ErrorNote error={error} /> : <div className="page-inner"><ErrorNote error={error} /></div>;
   if (!data) return <Loading />;
   const [info, devices, clips, osu] = data;
   const sys = sysLoad.data;
@@ -127,71 +127,95 @@ export function Devices() {
     ? [...sys.checks].sort((a, b) => (a.status === "warn" ? -1 : 1) - (b.status === "warn" ? -1 : 1))
     : [];
 
-  return (
-    <div className="page-inner">
-      <div className="page-header">
-        <div className="page-header-copy">
-          <h1 className="page-title">Games &amp; Devices</h1>
-          <p className="page-sub">
-            Replays are copied into RhythmSync's local library. <code>quaver.cfg</code> is only edited when you explicitly click Apply (always backed up first). osu! files are only read.
-          </p>
-        </div>
-        <div className="page-header-actions">
-          {view === "quaver" && (
-            <>
-              <button type="button" className="btn" disabled={busy} onClick={() => void pickQuaver()}>
-                <IFolder /> Choose folder
-              </button>
-              {info.quaver_dir && (
-                <button type="button" className="btn primary" disabled={busy} onClick={() => void act(api.scanQuaver)}>
-                  <ISync /> {busy ? "Syncing…" : "Sync replays"}
-                </button>
-              )}
-            </>
-          )}
-          {view === "osu" && (
-            <>
-              <button type="button" className="btn" disabled={busy} onClick={() => void pickOsu()}>
-                <IFolder /> Choose folder
-              </button>
-              {osuFound && (
-                <button type="button" className="btn primary" disabled={busy} onClick={() => void act(api.scanOsu)}>
-                  <ISync /> {busy ? "Syncing…" : "Sync replays"}
-                </button>
-              )}
-            </>
-          )}
-          {view === "system" && (
-            <button type="button" className="btn" onClick={sysLoad.reload} disabled={sysLoad.loading}>
-              <ISync /> {sysLoad.loading ? "Inspecting…" : "Refresh audit"}
+  const actions = (
+    <>
+      {view === "quaver" && (
+        <>
+          <button type="button" className="btn small" disabled={busy} onClick={() => void pickQuaver()}>
+            <IFolder /> Choose folder
+          </button>
+          {info.quaver_dir && (
+            <button type="button" className="btn primary small" disabled={busy} onClick={() => void act(api.scanQuaver)}>
+              <ISync /> {busy ? "Syncing…" : "Sync replays"}
             </button>
           )}
-          {view === "profiles" && (
-            <>
-              {sys && (
-                <button type="button" className="btn" onClick={() => openEdit(profileFromSnapshot(sys))}>
-                  Fill from this PC
-                </button>
-              )}
-              <button type="button" className="btn primary" onClick={() => openEdit({ ...BLANK })}>
-                New profile
-              </button>
-            </>
+        </>
+      )}
+      {view === "osu" && (
+        <>
+          <button type="button" className="btn small" disabled={busy} onClick={() => void pickOsu()}>
+            <IFolder /> Choose folder
+          </button>
+          {osuFound && (
+            <button type="button" className="btn primary small" disabled={busy} onClick={() => void act(api.scanOsu)}>
+              <ISync /> {busy ? "Sync replays" : "Sync replays"}
+            </button>
           )}
-        </div>
-      </div>
+        </>
+      )}
+      {view === "system" && (
+        <button type="button" className="btn small" onClick={sysLoad.reload} disabled={sysLoad.loading}>
+          <ISync /> {sysLoad.loading ? "Inspecting…" : "Refresh audit"}
+        </button>
+      )}
+      {view === "profiles" && (
+        <>
+          {sys && (
+            <button type="button" className="btn small" onClick={() => openEdit(profileFromSnapshot(sys))}>
+              Fill from this PC
+            </button>
+          )}
+          <button type="button" className="btn primary small" onClick={() => openEdit({ ...BLANK })}>
+            New profile
+          </button>
+        </>
+      )}
+    </>
+  );
 
-      <SubNav
-        items={[
-          { id: "quaver", label: "Quaver", count: clips.length > 0 ? `${clips.length} clips` : null },
-          { id: "osu", label: "osu!mania", count: osu.play_count ? `${osu.play_count} plays` : null },
-          { id: "system", label: "System checks", count: warnCount ? `${warnCount} warn` : null },
-          { id: "profiles", label: "Profiles", count: devices.length || null },
-        ]}
-        active={view}
-        onSelect={setView}
-        label="Games and devices views"
-      />
+  const subTabs: { id: DevicesView; label: string; count?: string | number | null }[] = [
+    { id: "quaver", label: "Quaver", count: clips.length > 0 ? `${clips.length} clips` : null },
+    { id: "osu", label: "osu!mania", count: osu.play_count ? `${osu.play_count} plays` : null },
+    { id: "system", label: "System checks", count: warnCount ? `${warnCount} warn` : null },
+    { id: "profiles", label: "Profiles", count: devices.length || null },
+  ];
+
+  return (
+    <div className={embedded ? "stack" : "page-inner"} style={embedded ? { gap: 16 } : undefined}>
+      {embedded ? (
+        <div className="row wrap" style={{ justifyContent: "space-between", gap: 10 }}>
+          <div className="seg" role="tablist" aria-label="Games and devices categories">
+            {subTabs.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={view === t.id}
+                className={view === t.id ? "on" : ""}
+                onClick={() => setView(t.id)}
+              >
+                <span>{t.label}</span>
+                {t.count != null && <span className="faint xs mono" style={{ marginLeft: 4 }}>{t.count}</span>}
+              </button>
+            ))}
+          </div>
+          <div className="row wrap" style={{ gap: 8 }}>{actions}</div>
+        </div>
+      ) : (
+        <>
+          <div className="page-header">
+            <div className="page-header-copy">
+              <h1 className="page-title">Games &amp; Devices</h1>
+              <p className="page-sub">
+                Replays are copied into RhythmSync's local library. <code>quaver.cfg</code> is only edited when you explicitly click Apply (always backed up first). osu! files are only read.
+              </p>
+            </div>
+            <div className="page-header-actions">{actions}</div>
+          </div>
+
+          <SubNav items={subTabs} active={view} onSelect={setView} label="Games and devices views" />
+        </>
+      )}
 
       {view === "quaver" && (
         <div className="stack" style={{ gap: 18 }}>
@@ -318,7 +342,7 @@ export function Devices() {
             )}
 
             <div className="faint xs" style={{ marginTop: 12 }}>
-              Supported: .qr replays (all versions) with .qua charts, 4K and 7K, Standard judgements, rate mods, Mirror, No LN, No Mines.
+              Supported: .qr replays (all versions) with .qua charts, Standard judgements, rate mods, Mirror, No LN, and No Mines. Quaver config exposes 4K and 7K settings. RhythmSync analyses and coaches supported modes across both games, up to 18K.
             </div>
           </section>
 
@@ -370,7 +394,7 @@ export function Devices() {
               RhythmSync never edits osu!'s settings.
             </div>
             <div className="faint xs" style={{ marginTop: 12 }}>
-              Supported: osu!mania replays from osu!lazer and osu!stable on native mania beatmaps, any key count (coaching for 4K and 7K),
+              Supported: osu!mania replays from osu!lazer and osu!stable on native mania beatmaps, with analysis and coaching for 1K–18K,
               Mirror, Hard Rock, Easy, Double Time, Half Time and other rate changes, Score V2 / lazer judgement rules. Not supported: converted
               osu!standard beatmaps, Random, Autoplay. New plays are imported automatically as soon as osu! saves them (Settings → Automation).
             </div>
@@ -548,7 +572,7 @@ function DeviceForm({ d, onSave, onCancel }: { d: Device; onSave: (d: Device) =>
         {field("Polling rate (Hz)", <input className="input" type="number" value={v.polling_hz ?? ""} onChange={n("polling_hz")} placeholder="1000" />)}
         {field("Display", <input className="input" value={v.display} onChange={f("display")} placeholder="e.g. 27in IPS" />)}
         {field("Refresh rate (Hz)", <input className="input" type="number" value={v.refresh_hz ?? ""} onChange={n("refresh_hz")} placeholder="144" />)}
-        {field("Key layout", <input className="input" value={v.key_layout} onChange={f("key_layout")} placeholder="4K: D F J K" />)}
+        {field("Key layout", <input className="input" value={v.key_layout} onChange={f("key_layout")} placeholder="4K: D F J K | 6K: S D F J K L" />)}
         <div style={{ gridColumn: "span 2" }}>{field("Notes", <input className="input" value={v.notes} onChange={f("notes")} />)}</div>
       </div>
       <div className="row" style={{ marginTop: 14 }}>

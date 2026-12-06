@@ -27,9 +27,7 @@ pub const KEY2: u32 = 1 << 28;
 pub const SCORE_V2: u32 = 1 << 29;
 pub const MIRROR: u32 = 1 << 30;
 
-const KEY_MODS: u32 = KEY1 | KEY2 | KEY3 | KEY4 | KEY5 | KEY6 | KEY7 | KEY8 | KEY9 | KEY_COOP;
-
-const NAMES: [(u32, &str); 20] = [
+const NAMES: &[(u32, &str)] = &[
     (NO_FAIL, "NF"),
     (EASY, "EZ"),
     (HIDDEN, "HD"),
@@ -47,19 +45,28 @@ const NAMES: [(u32, &str); 20] = [
     (KEY_COOP, "Coop"),
     (SCORE_V2, "V2"),
     (MIRROR, "MR"),
+    (KEY1, "1K"),
+    (KEY2, "2K"),
+    (KEY3, "3K"),
     (KEY4, "4K"),
+    (KEY5, "5K"),
+    (KEY6, "6K"),
     (KEY7, "7K"),
-    (KEY5 | KEY6 | KEY8 | KEY9 | KEY1 | KEY2 | KEY3, "Keys"),
+    (KEY8, "8K"),
+    (KEY9, "9K"),
 ];
 
 /// Short mod acronyms, e.g. `["HR", "DT"]` (NC implies DT, so DT is not repeated).
 pub fn mod_names(mods: u32) -> Vec<&'static str> {
     let mut out = Vec::new();
-    for (bit, name) in NAMES {
+    for &(bit, name) in NAMES {
         if mods & bit == 0 {
             continue;
         }
         if bit == DOUBLE_TIME && mods & NIGHTCORE != 0 {
+            continue;
+        }
+        if bit == SUDDEN_DEATH && mods & PERFECT != 0 {
             continue;
         }
         out.push(name);
@@ -98,15 +105,32 @@ pub fn unsupported_mods(mods: u32) -> Vec<&'static str> {
     if mods & AUTOPLAY != 0 || mods & CINEMA != 0 {
         out.push("Autoplay/Cinema");
     }
-    if mods & KEY_MODS != 0 {
-        out.push("Key-count mods (converted key layouts)");
-    }
     out
+}
+
+/// Legacy flags for mods that affect reconstruction or have a legacy representation.
+pub(super) fn legacy_bit(acronym: &str) -> u32 {
+    match acronym {
+        "DC" => HALF_TIME,
+        "DS" => KEY_COOP,
+        "SV2" => SCORE_V2,
+        _ => NAMES.iter().find(|&&(_, name)| name == acronym).map_or(0, |&(bit, _)| bit),
+    }
+}
+
+pub(super) fn unsupported_lazer_mod(acronym: &str) -> bool {
+    matches!(acronym, "WU" | "WD" | "AS" | "HO" | "IN" | "NR")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_native_key_mods_and_prefers_perfect_over_sudden_death() {
+        assert!(unsupported_mods(KEY1 | KEY2 | KEY3 | KEY4 | KEY5 | KEY6 | KEY7 | KEY8 | KEY9).is_empty());
+        assert_eq!(mod_names(KEY1 | KEY3 | KEY9 | SUDDEN_DEATH | PERFECT), ["PF", "1K", "3K", "9K"]);
+    }
 
     #[test]
     fn rates_names_and_unsupported() {

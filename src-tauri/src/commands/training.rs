@@ -4,20 +4,35 @@ use super::*;
 // Profile / training
 // ---------------------------------------------------------------------------
 
+pub(super) fn latest_training_key_count(conn: &rusqlite::Connection) -> R<Option<i64>> {
+    conn.query_row(concat!(
+        "SELECT c.key_count FROM plays p JOIN charts c ON c.id = p.chart_id
+         JOIN play_derived d ON d.play_id = p.id
+         WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0
+           AND c.key_count > 0 AND p.game = ",
+        active_game_sql!(),
+        " ORDER BY p.played_at DESC, p.id DESC LIMIT 1"
+    ), [], |r| r.get(0)).optional().map_err(e)
+}
+
 /// Validated non-practice plays only — never coach from mismatched, unsupported, or drill-clip reconstructions.
-pub(super) fn play_records(s: &Store) -> R<Vec<PlayRecord>> {
-    let mut st = s
-        .conn
+pub(super) fn play_records(conn: &rusqlite::Connection, key_count: Option<i64>) -> R<Vec<PlayRecord>> {
+    let key_count = match key_count {
+        Some(k) => Some(k),
+        None => latest_training_key_count(conn)?,
+    };
+    let mut st = conn
         .prepare(concat!(
             "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate, d.analysis_json
              FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-             WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+             WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0
+               AND c.key_count = ?1 AND c.key_count > 0 AND p.game = ",
             active_game_sql!(),
-            " ORDER BY p.played_at"
+            " ORDER BY p.played_at, p.id"
         ))
         .map_err(e)?;
     let rows = st
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?)))
+        .query_map([key_count], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?)))
         .map_err(e)?;
     Ok(rows
         .flatten()
@@ -30,119 +45,83 @@ pub(super) fn play_records(s: &Store) -> R<Vec<PlayRecord>> {
 /// Validated plays belonging to an exercise's active window (linked drill clips + practice chart),
 /// enriched with accuracy and completion flag for automatic statistical rep grading.
 pub(super) fn exercise_drill_plays(
-    s: &Store,
-    exercise_id: i64,
+    conn: &rusqlite::Connection,
+    exercise_id: Option<i64>,
     practice_chart_id: Option<i64>,
     started_at: i64,
     ended_at: Option<i64>,
+    metric_key: &str,
 ) -> R<Vec<DrillPlayInput>> {
-    let end_bound = ended_at.unwrap_or(i64::MAX);
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut out: Vec<DrillPlayInput> = Vec::new();
-
-    // 1. Plays on linked drill clips for this exercise.
-    let mut st_clips = s
-        .conn
-        .prepare(
-            "SELECT DISTINCT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate,
-                    p.recorded_json, d.ended_early, d.analysis_json
-             FROM exercise_clips ec
-             JOIN charts c ON c.hash = ec.chart_hash
-             JOIN plays p ON p.chart_id = c.id
-             JOIN play_derived d ON d.play_id = p.id
-             WHERE ec.exercise_id = ?1 AND p.status IN ('verified', 'approximate')
-               AND p.played_at >= ?2 AND p.played_at < ?3
-             ORDER BY p.played_at",
-        )
-        .map_err(e)?;
-    let clip_rows = st_clips
-        .query_map(params![exercise_id, started_at, end_bound], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, bool>(6)?,
-                r.get::<_, String>(7)?,
-            ))
-        })
-        .map_err(e)?;
-    for row in clip_rows.flatten() {
-        let (pid, cid, label, at, rate, rec_str, ended_early, a_str) = row;
-        if !seen.insert(pid) {
-            continue;
-        }
-        let Ok(analysis) = serde_json::from_str::<SessionAnalysis>(&a_str) else { continue };
-        let rec: Value = serde_json::from_str(&rec_str).unwrap_or(Value::Null);
-        let accuracy = rec["accuracy"].as_f64().unwrap_or(0.0);
-        out.push(DrillPlayInput {
-            play_id: pid,
-            chart_id: cid,
-            chart_label: label,
-            played_at_ms: at,
-            rate,
-            accuracy,
-            ended_early,
-            is_clip: true,
-            analysis,
-        });
+    let mut stmt = conn.prepare(concat!(
+        "WITH clip_charts AS (
+            SELECT DISTINCT c.id FROM exercise_clips ec JOIN charts c ON c.hash = ec.chart_hash
+            WHERE ec.exercise_id = ?1
+         )
+         SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate,
+                p.recorded_json, d.ended_early, d.analysis_json, clip.id IS NOT NULL
+         FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
+         LEFT JOIN clip_charts clip ON clip.id = p.chart_id
+         WHERE (clip.id IS NOT NULL OR p.chart_id = ?2)
+           AND p.played_at >= ?3 AND p.played_at < ?4
+           AND p.status IN ('verified', 'approximate') AND p.game = ",
+        active_game_sql!(),
+        " ORDER BY p.played_at, p.id"
+    )).map_err(e)?;
+    let mut events_stmt = conn.prepare("SELECT events_json FROM play_derived WHERE play_id = ?1").map_err(e)?;
+    let rows = stmt.query_map(
+        params![exercise_id, practice_chart_id, started_at, ended_at.unwrap_or(i64::MAX)],
+        |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?,
+            r.get::<_, bool>(6)?, r.get::<_, String>(7)?, r.get::<_, bool>(8)?,
+        )),
+    ).map_err(e)?;
+    let mut plays = Vec::new();
+    for (play_id, chart_id, chart_label, played_at_ms, rate, recorded, ended_early, analysis, is_clip) in rows.flatten() {
+        let Ok(analysis) = serde_json::from_str::<SessionAnalysis>(&analysis) else { continue };
+        let accuracy = serde_json::from_str::<Value>(&recorded).ok()
+            .and_then(|value| value["accuracy"].as_f64()).unwrap_or(0.0);
+        let events = if training::drill_needs_events(&analysis, metric_key) {
+            let json: String = events_stmt.query_row([play_id], |r| r.get(0)).map_err(e)?;
+            serde_json::from_str(&json).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        plays.push(DrillPlayInput { play_id, chart_id, chart_label, played_at_ms, rate, accuracy, ended_early, is_clip, analysis, events });
     }
+    Ok(plays)
+}
 
-    // 2. Plays on the exercise's source/practice chart during the active window.
-    if let Some(pc) = practice_chart_id {
-        let mut st_src = s
-            .conn
-            .prepare(
-                "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate,
-                        p.recorded_json, d.ended_early, d.analysis_json
-                 FROM plays p
-                 JOIN charts c ON c.id = p.chart_id
-                 JOIN play_derived d ON d.play_id = p.id
-                 WHERE p.chart_id = ?1 AND p.status IN ('verified', 'approximate')
-                   AND p.played_at >= ?2 AND p.played_at < ?3
-                 ORDER BY p.played_at",
-            )
-            .map_err(e)?;
-        let src_rows = st_src
-            .query_map(params![pc, started_at, end_bound], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, f64>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, bool>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })
-            .map_err(e)?;
-        for row in src_rows.flatten() {
-            let (pid, cid, label, at, rate, rec_str, ended_early, a_str) = row;
-            if !seen.insert(pid) {
-                continue;
-            }
-            let Ok(analysis) = serde_json::from_str::<SessionAnalysis>(&a_str) else { continue };
-            let rec: Value = serde_json::from_str(&rec_str).unwrap_or(Value::Null);
-            let accuracy = rec["accuracy"].as_f64().unwrap_or(0.0);
-            out.push(DrillPlayInput {
-                play_id: pid,
-                chart_id: cid,
-                chart_label: label,
-                played_at_ms: at,
-                rate,
-                accuracy,
-                ended_early,
-                is_clip: false,
-                analysis,
-            });
-        }
-    }
+pub(super) fn exercise_coaching(
+    metric_key: &str,
+    rate: f64,
+    target_reps: i64,
+    baseline: &Value,
+    plays: &[DrillPlayInput],
+) -> training::DrillCoaching {
+    training::coach_exercise(metric_key, rate, target_reps.max(1) as usize, stored_baseline_median(baseline), plays)
+}
 
-    out.sort_by_key(|p| p.played_at_ms);
-    Ok(out)
+fn stored_baseline_median(baseline: &Value) -> Option<f64> {
+    baseline["median"].as_f64().filter(|v| v.is_finite()).or_else(|| {
+        let values: Vec<f64> = baseline["values"].as_array()?.iter().filter_map(Value::as_f64).collect();
+        (!values.is_empty()).then(|| rhythm_core::stats::median(&values))
+    })
+}
+
+fn latest_clean_retest(
+    conn: &rusqlite::Connection,
+    source_chart: Option<i64>,
+    completed_at: i64,
+    metric_key: &str,
+    baseline: &Value,
+) -> Option<i64> {
+    let source_chart = source_chart?;
+    let baseline = stored_baseline_median(baseline);
+    exercise_drill_plays(conn, None, Some(source_chart), completed_at, None, metric_key).ok()?
+        .into_iter().rev()
+        .find(|play| training::grade_drill_play(play, metric_key, baseline).clean)
+        .map(|play| play.played_at_ms)
 }
 
 pub(super) fn play_events(s: &Store, play_id: i64) -> Option<Vec<AnalysedEvent>> {
@@ -151,12 +130,16 @@ pub(super) fn play_events(s: &Store, play_id: i64) -> Option<Vec<AnalysedEvent>>
 }
 
 #[tauri::command]
-pub async fn get_profile(state: State<'_, AppState>) -> R<Value> {
+pub async fn get_profile(state: State<'_, AppState>, key_count: Option<i64>) -> R<Value> {
     let rd = state.reader.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
-        let recs = play_records(&s)?;
-        Ok(json!({ "dimensions": profile::build_profile(&recs, now_ms()), "validated_plays": recs.len() }))
+        let key_count = match key_count {
+            Some(k) => Some(k),
+            None => latest_training_key_count(&s.conn)?,
+        };
+        let recs = play_records(&s.conn, key_count)?;
+        Ok(json!({ "dimensions": profile::build_profile(&recs, now_ms()), "validated_plays": recs.len(), "key_count": key_count }))
     })
     .await
     .map_err(e)?
@@ -168,36 +151,43 @@ const DRILL_COOLDOWN_MS: i64 = 7 * 86_400_000;
 pub(super) struct DrillHistory {
     /// Most recent completion timestamp per weakness_key (`status = 'completed'`).
     pub completed_by_weakness: HashMap<String, i64>,
+    clean_retest_by_weakness: HashMap<String, i64>,
     /// Most recent drill timestamp per `(weakness_key, source_chart_id)` across all statuses.
     pub drilled_by_weakness_chart: HashMap<(String, i64), i64>,
     /// Most recent drill timestamp per `source_chart_id` across any weakness.
     pub drilled_by_chart: HashMap<i64, i64>,
 }
 
-pub(super) fn load_drill_history(s: &Store) -> DrillHistory {
+pub(super) fn load_drill_history(s: &Store, key_count: Option<i64>) -> DrillHistory {
     let mut h = DrillHistory::default();
     let Ok(mut st) = s.conn.prepare(
-        "SELECT weakness_key, source_chart_id, status, created_at, completed_at FROM exercises",
+        "SELECT e.weakness_key, e.source_chart_id, e.status, e.created_at, e.completed_at, e.metric_key, e.baseline_json
+         FROM exercises e LEFT JOIN charts c ON c.id = e.source_chart_id
+         WHERE COALESCE(c.key_count, json_extract(e.baseline_json, '$.key_count')) = ?1
+         ORDER BY COALESCE(e.completed_at, e.created_at) DESC, e.id DESC",
     ) else {
         return h;
     };
-    let Ok(rows) = st.query_map([], |r| {
+    let Ok(rows) = st.query_map([key_count], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<i64>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, Option<i64>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
         ))
     }) else {
         return h;
     };
-    for (wkey, chart_id, status, created_at, completed_at) in rows.flatten() {
+    for (wkey, chart_id, status, created_at, completed_at, metric_key, baseline_json) in rows.flatten() {
         let ts = completed_at.unwrap_or(created_at);
-        if status == "completed" {
-            let e = h.completed_by_weakness.entry(wkey.clone()).or_insert(ts);
-            if ts > *e {
-                *e = ts;
+        if status == "completed" && !h.completed_by_weakness.contains_key(&wkey) {
+            h.completed_by_weakness.insert(wkey.clone(), ts);
+            let baseline = serde_json::from_str(&baseline_json).unwrap_or(Value::Null);
+            if let Some(retest) = latest_clean_retest(&s.conn, chart_id, ts, &metric_key, &baseline) {
+                h.clean_retest_by_weakness.insert(wkey.clone(), retest);
             }
         }
         if let Some(cid) = chart_id {
@@ -214,19 +204,18 @@ pub(super) fn load_drill_history(s: &Store) -> DrillHistory {
     h
 }
 
-/// True when a drill for this weakness was completed recently and fewer than 2 newer full-song
-/// plays have shown the weakness recurring since completion (still awaiting retest / retention).
+/// Suppress automatic suggestions during the retest window or after a successful retest,
+/// until at least two newer full-song plays show recurrence.
 pub(super) fn weakness_needs_retest(w: &training::Weakness, history: &DrillHistory, now: i64) -> (Option<i64>, bool) {
     let Some(&completed_at) = history.completed_by_weakness.get(&w.key) else {
         return (None, false);
     };
     let within_window = now.saturating_sub(completed_at) <= DRILL_COOLDOWN_MS;
-    let post_present = w
-        .evidence
-        .iter()
-        .filter(|ev| ev.present && ev.played_at_ms > completed_at)
+    let clean_retest = history.clean_retest_by_weakness.get(&w.key).copied();
+    let post_present = w.evidence.iter()
+        .filter(|ev| ev.present && ev.played_at_ms > clean_retest.unwrap_or(completed_at))
         .count();
-    (Some(completed_at), within_window && post_present < 2)
+    (Some(completed_at), (within_window || clean_retest.is_some()) && post_present < 2)
 }
 
 /// Rank candidate `(chart_id, play_id, played_at_ms, from_evidence)` entries so previously drilled
@@ -333,21 +322,25 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>, key_c
     let rd = state.reader.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
-        // 4K and 7K are different skills: progress is always shown for one key mode.
+        // Progress is always shown for one key mode.
         let key_counts: Vec<i64> = {
             let mut st = s
                 .conn
                 .prepare(concat!(
                     "SELECT c.key_count FROM plays p JOIN charts c ON c.id = p.chart_id
-                     WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+                     WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND c.key_count > 0
+                       AND p.game = ",
                     active_game_sql!(),
-                    " GROUP BY c.key_count ORDER BY MAX(p.played_at) DESC"
+                    " GROUP BY c.key_count ORDER BY c.key_count"
                 ))
                 .map_err(e)?;
             let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
             rows.flatten().collect()
         };
-        let kc: i64 = key_count.map(i64::from).filter(|k| key_counts.contains(k)).or(key_counts.first().copied()).unwrap_or(4);
+        let kc = match key_count.filter(|&k| key_counts.contains(&i64::from(k))) {
+            Some(k) => Some(i64::from(k)),
+            None => latest_training_key_count(&s.conn)?,
+        };
         let is_osu = active_game(&s.conn) == crate::osu_import::GAME;
         let mut st = s
             .conn
@@ -439,13 +432,17 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>, key_c
 }
 
 #[tauri::command]
-pub async fn get_weaknesses(state: State<'_, AppState>) -> R<Value> {
+pub async fn get_weaknesses(state: State<'_, AppState>, key_count: Option<i64>) -> R<Value> {
     let rd = state.reader.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
-        let recs = play_records(&s)?;
+        let key_count = match key_count {
+            Some(k) => Some(k),
+            None => latest_training_key_count(&s.conn)?,
+        };
+        let recs = play_records(&s.conn, key_count)?;
         let ws = training::detect_weaknesses(&recs, 20);
-        let history = load_drill_history(&s);
+        let history = load_drill_history(&s, key_count);
         let now = now_ms();
         let mut items: Vec<(bool, Value)> = ws
             .iter()
@@ -453,6 +450,11 @@ pub async fn get_weaknesses(state: State<'_, AppState>) -> R<Value> {
                 let mut sugs = suggest_sections(&s, &recs, w, &history, now);
                 let primary = if sugs.is_empty() { None } else { Some(sugs.remove(0)) };
                 let (completed_at, needs_retest) = weakness_needs_retest(w, &history, now);
+                let mut w = w.clone();
+                if let Some(template) = &mut w.template {
+                    let base = capture_drill_baseline(&recs, &template.metric_key, now);
+                    template.target = training::clean_threshold(&template.metric_key, stored_baseline_median(&base)).1;
+                }
                 (
                     needs_retest,
                     json!({
@@ -460,6 +462,7 @@ pub async fn get_weaknesses(state: State<'_, AppState>) -> R<Value> {
                         "suggestion": primary,
                         "alternatives": sugs,
                         "recently_completed_at": completed_at,
+                        "retest_goal_met_at": history.clean_retest_by_weakness.get(&w.key),
                         "needs_retest": needs_retest,
                     }),
                 )
@@ -468,7 +471,7 @@ pub async fn get_weaknesses(state: State<'_, AppState>) -> R<Value> {
         // Keep active/fresh weaknesses ahead of recently completed ones awaiting retest.
         items.sort_by_key(|(needs_retest, _)| *needs_retest);
         let out: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
-        Ok(json!({ "weaknesses": out, "validated_plays": recs.len() }))
+        Ok(json!({ "weaknesses": out, "validated_plays": recs.len(), "key_count": key_count }))
     })
     .await
     .map_err(e)?
@@ -478,6 +481,15 @@ fn metric_points<'a>(recs: impl IntoIterator<Item = &'a PlayRecord>, metric_key:
     recs.into_iter()
         .filter_map(|r| training::metric_value(&r.analysis, metric_key).map(|(v, n)| MetricPoint { play_id: r.play_id, chart_id: r.chart_id, played_at_ms: r.played_at_ms, value: v, n }))
         .collect()
+}
+
+fn capture_drill_baseline(recs: &[PlayRecord], metric_key: &str, captured_at: i64) -> Value {
+    let mut points = metric_points(recs.iter().filter(|p| p.played_at_ms < captured_at), metric_key);
+    points.retain(|p| p.value.is_finite());
+    points.sort_by_key(|p| std::cmp::Reverse((p.played_at_ms, p.play_id)));
+    let values: Vec<f64> = points.into_iter().take(10).map(|p| p.value).collect();
+    let median = (!values.is_empty()).then(|| rhythm_core::stats::median(&values));
+    json!({ "metric_key": metric_key, "values": values, "median": median, "captured_at": captured_at })
 }
 
 #[derive(Deserialize)]
@@ -492,7 +504,7 @@ pub struct NewExercise {
 }
 
 #[tauri::command]
-pub async fn create_exercise(state: State<'_, AppState>, input: NewExercise) -> R<i64> {
+pub async fn create_exercise(state: State<'_, AppState>, input: NewExercise, key_count: Option<i64>) -> R<i64> {
     check_len("notes", &input.notes, 2000)?;
     if !(1..=50).contains(&input.target_reps) || !(0..=1800).contains(&input.rest_seconds) {
         return Err("Repetitions must be 1–50 and rest 0–1800 s.".into());
@@ -503,28 +515,33 @@ pub async fn create_exercise(state: State<'_, AppState>, input: NewExercise) -> 
     let wr = state.writer.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = wr.lock().unwrap_or_else(|p| p.into_inner());
-        let recs = play_records(&s)?;
+        let key_count = match key_count {
+            Some(k) => Some(k),
+            None => latest_training_key_count(&s.conn)?,
+        };
+        let recs = play_records(&s.conn, key_count)?;
         let ws = training::detect_weaknesses(&recs, 20);
         let w = ws.iter().find(|w| w.key == input.weakness_key).ok_or("That weakness is no longer detected in your recent plays.")?;
         let t = w.template.as_ref().ok_or("No exercise is defined for this weakness yet.")?;
-        let history = load_drill_history(&s);
+        let history = load_drill_history(&s, key_count);
         let sugs = suggest_sections(&s, &recs, w, &history, now_ms());
         let sug = input
             .chart_id
             .and_then(|cid| sugs.iter().find(|v| v["chart_id"].as_i64() == Some(cid)).cloned())
             .or_else(|| sugs.into_iter().next());
         let chart_id = sug.as_ref().and_then(|v| v["chart_id"].as_i64());
-        let base = metric_points(&recs, &t.metric_key);
-        let base_vals: Vec<f64> = base.iter().rev().take(10).map(|p| p.value).collect();
-        let baseline = json!({ "metric_key": t.metric_key, "values": base_vals, "median": rhythm_core::stats::median(&base_vals), "captured_at": now_ms() });
+        let created_at = now_ms();
+        let mut baseline = capture_drill_baseline(&recs, &t.metric_key, created_at);
+        baseline["key_count"] = json!(key_count);
+        let target = training::clean_threshold(&t.metric_key, stored_baseline_median(&baseline)).1;
         s.conn
             .execute(
                 "INSERT INTO exercises(created_at, weakness_key, metric_key, title, purpose, instructions_json, source_chart_id, practice_chart_id, section_json, rate, target_reps, rest_seconds, target_text, baseline_json, notes)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?10,?11,?12,?13,?14)",
                 params![
-                    now_ms(), w.key, t.metric_key, t.title, t.purpose, serde_json::to_string(&t.instructions).unwrap(), chart_id,
+                    created_at, w.key, t.metric_key, t.title, t.purpose, serde_json::to_string(&t.instructions).unwrap(), chart_id,
                     sug.as_ref().map(|v| v["section"].to_string()), input.rate.unwrap_or(t.suggested_rate), input.target_reps, input.rest_seconds,
-                    t.target, baseline.to_string(), input.notes
+                    target, baseline.to_string(), input.notes
                 ],
             )
             .map_err(e)?;
@@ -543,61 +560,6 @@ pub async fn list_exercises(state: State<'_, AppState>) -> R<Vec<Value>> {
     })
     .await
     .map_err(e)?
-}
-
-struct ExercisePlay {
-    record: PlayRecord,
-    is_practice: bool,
-    accuracy: f64,
-    ended_early: bool,
-}
-
-fn load_exercise_plays(conn: &rusqlite::Connection) -> R<Vec<ExercisePlay>> {
-    let mut stmt = conn
-        .prepare(concat!(
-            "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate,
-                    c.is_practice, p.recorded_json, d.ended_early, d.analysis_json
-             FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-             WHERE p.status IN ('verified', 'approximate') AND p.game = ",
-            active_game_sql!(),
-            "
-               AND (c.is_practice = 0
-                    OR c.id IN (SELECT practice_chart_id FROM exercises WHERE practice_chart_id IS NOT NULL)
-                    OR c.hash IN (SELECT chart_hash FROM exercise_clips))
-             ORDER BY p.played_at, p.id"
-        ))
-        .map_err(e)?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, f64>(4)?,
-                r.get::<_, bool>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, bool>(7)?,
-                r.get::<_, String>(8)?,
-            ))
-        })
-        .map_err(e)?;
-    Ok(rows
-        .flatten()
-        .filter_map(|(play_id, chart_id, chart_label, played_at_ms, rate, is_practice, recorded, ended_early, analysis)| {
-            let analysis = serde_json::from_str::<SessionAnalysis>(&analysis).ok()?;
-            let accuracy = serde_json::from_str::<Value>(&recorded)
-                .ok()
-                .and_then(|r| r["accuracy"].as_f64())
-                .unwrap_or(0.0);
-            Some(ExercisePlay {
-                record: PlayRecord { play_id, chart_id, chart_label, played_at_ms, rate, analysis },
-                is_practice,
-                accuracy,
-                ended_early,
-            })
-        })
-        .collect())
 }
 
 fn load_exercise_clip_charts(conn: &rusqlite::Connection) -> R<HashMap<i64, Vec<i64>>> {
@@ -650,7 +612,8 @@ fn list_exercises_inner(conn: &rusqlite::Connection) -> R<Vec<Value>> {
         .prepare(
             "SELECT e.id, e.created_at, e.weakness_key, e.metric_key, e.title, e.purpose, e.instructions_json, e.source_chart_id, e.practice_chart_id, e.section_json, e.rate,
                     e.target_reps, e.rest_seconds, e.target_text, e.baseline_json, e.status, e.completed_at, e.notes,
-                    c.title || ' [' || c.difficulty_name || ']', c.length_ms
+                    c.title || ' [' || c.difficulty_name || ']', c.length_ms,
+                    COALESCE(c.key_count, json_extract(e.baseline_json, '$.key_count'))
              FROM exercises e LEFT JOIN charts c ON c.id = e.source_chart_id ORDER BY e.status = 'active' DESC, e.created_at DESC",
         )
         .map_err(e)?;
@@ -664,7 +627,7 @@ fn list_exercises_inner(conn: &rusqlite::Connection) -> R<Vec<Value>> {
                 "rate": r.get::<_, f64>(10)?, "target_reps": r.get::<_, i64>(11)?, "rest_seconds": r.get::<_, i64>(12)?, "target": r.get::<_, String>(13)?,
                 "baseline": serde_json::from_str::<Value>(&r.get::<_, String>(14)?).unwrap_or(Value::Null), "status": r.get::<_, String>(15)?,
                 "completed_at": r.get::<_, Option<i64>>(16)?, "notes": r.get::<_, String>(17)?, "chart_label": r.get::<_, Option<String>>(18)?,
-                "chart_length_ms": r.get::<_, Option<i64>>(19)?,
+                "chart_length_ms": r.get::<_, Option<i64>>(19)?, "key_count": r.get::<_, Option<i64>>(20)?,
             }))
         })
         .map_err(e)?
@@ -673,13 +636,9 @@ fn list_exercises_inner(conn: &rusqlite::Connection) -> R<Vec<Value>> {
     if rows.is_empty() {
         return Ok(rows);
     }
-    let history = load_exercise_plays(conn)?;
+    let mut history_by_mode = HashMap::new();
     let clips_by_exercise = load_exercise_clip_charts(conn)?;
     let mut attempts_by_exercise = load_exercise_attempts(conn)?;
-    let mut by_chart = HashMap::<_, Vec<_>>::new();
-    for play in &history {
-        by_chart.entry(play.record.chart_id).or_default().push(play);
-    }
     let mut points_by_metric = HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for mut ex in rows {
@@ -690,61 +649,36 @@ fn list_exercises_inner(conn: &rusqlite::Connection) -> R<Vec<Value>> {
         let is_completed = status_str == "completed";
         let pchart = ex["practice_chart_id"].as_i64();
         let mkey = ex["metric_key"].as_str().unwrap_or("");
-        let pts = points_by_metric.entry(mkey.to_owned()).or_insert_with(|| {
-            metric_points(history.iter().filter(|p| !p.is_practice).map(|p| &p.record), mkey)
-        });
-        let clip_chart_ids = clips_by_exercise.get(&id).map(Vec::as_slice).unwrap_or_default();
-        let mut clip_pts = metric_points(
-            clip_chart_ids.iter().filter_map(|c| by_chart.get(c)).flatten().map(|p| &p.record),
-            mkey,
-        );
-        clip_pts.sort_by_key(|p| (p.played_at_ms, p.play_id));
-        let mut practice_charts = clip_chart_ids.to_vec();
-        if let Some(pc) = pchart {
-            if !practice_charts.contains(&pc) {
-                practice_charts.push(pc);
+        let key_count = ex["key_count"].as_i64();
+        if let Some(k) = key_count {
+            if let std::collections::hash_map::Entry::Vacant(entry) = history_by_mode.entry(k) {
+                entry.insert(play_records(conn, Some(k))?);
             }
         }
+        let history = key_count.and_then(|k| history_by_mode.get(&k)).map_or(&[][..], Vec::as_slice);
+        let pts = points_by_metric.entry((key_count, mkey.to_owned()))
+            .or_insert_with(|| metric_points(history, mkey));
+        let drill_plays = exercise_drill_plays(conn, Some(id), pchart, started, ended_at, mkey)?;
+        let practice_points: Vec<MetricPoint> = drill_plays.iter().filter_map(|p| {
+            let (value, n) = training::drill_metric_value(p, mkey)?;
+            Some(MetricPoint { play_id: p.play_id, chart_id: p.chart_id, played_at_ms: p.played_at_ms, value, n })
+        }).collect();
+        let mut practice_charts = clips_by_exercise.get(&id).cloned().unwrap_or_default();
+        if let Some(pc) = pchart.filter(|pc| !practice_charts.contains(pc)) {
+            practice_charts.push(pc);
+        }
+        let source_chart = ex["source_chart_id"].as_i64();
         let eval = training::evaluate_exercise_full(
-            mkey,
-            pts,
-            &clip_pts,
-            started,
-            ended_at,
-            is_completed,
-            &practice_charts,
-            ex["source_chart_id"].as_i64(),
+            mkey, pts, &practice_points, started, ended_at, is_completed, &practice_charts, source_chart,
         );
         let manual = attempts_by_exercise.remove(&id).unwrap_or_default();
         let base_rate = ex["rate"].as_f64().unwrap_or(1.0);
-        let target_reps = ex["target_reps"].as_i64().unwrap_or(5).max(1) as usize;
-        let baseline_median = eval
-            .baseline
-            .median
-            .or_else(|| ex["baseline"]["median"].as_f64().filter(|v| v.is_finite()));
-        let end = ended_at.unwrap_or(i64::MAX);
-        let mut drill_plays = Vec::new();
-        for chart_id in &practice_charts {
-            let Some(plays) = by_chart.get(chart_id) else { continue };
-            let first = plays.partition_point(|p| p.record.played_at_ms < started);
-            let last = plays.partition_point(|p| p.record.played_at_ms < end);
-            let is_clip = clip_chart_ids.contains(chart_id);
-            for p in plays.get(first..last).unwrap_or_default() {
-                let r = &p.record;
-                drill_plays.push(DrillPlayInput {
-                    play_id: r.play_id,
-                    chart_id: r.chart_id,
-                    chart_label: r.chart_label.clone(),
-                    played_at_ms: r.played_at_ms,
-                    rate: r.rate,
-                    accuracy: p.accuracy,
-                    ended_early: p.ended_early,
-                    is_clip,
-                    analysis: r.analysis.clone(),
-                });
-            }
-        }
-        let coaching = training::coach_exercise(mkey, base_rate, target_reps, baseline_median, &drill_plays);
+        let target_reps = ex["target_reps"].as_i64().unwrap_or(5);
+        let coaching = exercise_coaching(mkey, base_rate, target_reps, &ex["baseline"], &drill_plays);
+        let retest_goal_met_at = ended_at.filter(|_| is_completed)
+            .and_then(|ts| latest_clean_retest(conn, source_chart, ts, mkey, &ex["baseline"]));
+        ex["target"] = json!(coaching.threshold_label);
+        ex["retest_goal_met_at"] = json!(retest_goal_met_at);
         ex["evaluation"] = serde_json::to_value(eval).unwrap();
         ex["manual_attempts"] = json!(manual.total);
         ex["clean_attempts"] = json!(manual.clean);
@@ -887,17 +821,13 @@ pub async fn poll_quaver_changes(app: tauri::AppHandle, state: State<'_, AppStat
                     .unwrap_or_default();
 
                 for (ex_id, started, mkey, title, pchart, rate, target_reps, rest_s, base_json) in active {
-                    let Ok(drill_plays) = exercise_drill_plays(&s, ex_id, pchart, started, None) else { continue };
-                    let has_new = drill_plays.iter().any(|p| p.play_id > prev_max_id);
-                    if !has_new {
+                    let Ok(drill_plays) = exercise_drill_plays(&s.conn, Some(ex_id), pchart, started, None, &mkey) else { continue };
+                    if !drill_plays.iter().any(|p| p.play_id > prev_max_id) {
                         continue;
                     }
-                    let base_med = serde_json::from_str::<Value>(&base_json)
-                        .ok()
-                        .and_then(|v| v["median"].as_f64())
-                        .filter(|v| v.is_finite());
-                    let coaching = training::coach_exercise(&mkey, rate, target_reps.max(1) as usize, base_med, &drill_plays);
-                    if let Some(newest) = coaching.graded_reps.first() {
+                    let baseline = serde_json::from_str(&base_json).unwrap_or(Value::Null);
+                    let coaching = exercise_coaching(&mkey, rate, target_reps, &baseline, &drill_plays);
+                    if let Some(newest) = coaching.graded_reps.iter().find(|g| g.play_id.is_some_and(|id| id > prev_max_id)) {
                         latest_rep = Some(json!({
                             "exercise_id": ex_id,
                             "exercise_title": title,
@@ -1057,6 +987,74 @@ mod tests {
     use rhythm_core::training::{Weakness, WeaknessEvidence, WeaknessStatus};
 
     #[test]
+    fn weakness_and_profile_records_keep_lane_metrics_in_the_selected_mode() {
+        use rhythm_core::model::{EventKind, JudgedEvent, Judgement};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM ids WHERE i < 103)
+             INSERT INTO source_files(id, sha256, kind, original_path, stored_name, size, imported_at)
+             SELECT i, 'source-' || i, 'test', '', '', 0, 0 FROM ids;
+             INSERT INTO charts(id, game, hash, title, artist, creator, difficulty_name, key_count,
+                 note_count, ln_count, length_ms, dominant_bpm, avg_nps, peak_nps, source_file_id, parser_version, is_practice)
+             SELECT id, 'quaver', 'chart-' || id, '', '', '', '', id, 120, 0, 12000, 120, 10, 10, id, 'v1', 0
+             FROM source_files WHERE id IN (5, 6, 8, 9, 10);"
+        ).unwrap();
+        for keys in [5u8, 6, 8, 9, 10] {
+            let events: Vec<_> = (0..120).map(|i| {
+                let lane = if i % 2 == 0 { 1 } else { 3 };
+                let spread = if lane == 3 { i32::from(keys) * 2 } else { 2 };
+                let err = if i % 4 < 2 { spread } else { -spread };
+                let t = i as i32 * 100;
+                AnalysedEvent {
+                    e: JudgedEvent { note_index: i, lane, kind: EventKind::Head,
+                        target_ms: t, input_ms: Some(t + err), judgement: Judgement::Great,
+                        game_hit_difference: Some(-err), hit_error_ms: Some(f64::from(err)), miss_kind: None },
+                    tags: 0, local_nps: 10.0, position: i as f64 / 120.0,
+                }
+            }).collect();
+            let mut analysis = rhythm_core::analysis::analyse_with_inputs(&events, &[], keys, 1.0, [10.0; 6]);
+            analysis.insights = vec![Insight {
+                key: "lane:3:spread".into(), category: InsightCategory::Observation,
+                confidence: Confidence::High, title: "Lane 3 spread".into(), detail: String::new(), evidence: Vec::new(),
+            }];
+            let encoded = serde_json::to_string(&analysis).unwrap();
+            for take in 1..=3 {
+                let id = i64::from(keys) * 10 + take;
+                conn.execute(
+                    "INSERT INTO plays(id, game, source_file_id, replay_hash, chart_hash, chart_id, player_name,
+                         played_at, mods, mod_names, rate, recorded_json, status, parser_version, imported_at)
+                     VALUES (?1, 'quaver', ?1, 'replay-' || ?1, 'chart-' || ?2, ?2, 'Player', ?1, 0, '', 1, '{}', 'verified', 'v1', 0)",
+                    params![id, keys],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO play_derived(play_id, analysis_version, accuracy, ended_early, validation_json,
+                         events_json, analysis_json, computed_at)
+                     VALUES (?1, 'v1', 98, 0, '{}', '[]', ?2, 0)",
+                    params![id, encoded],
+                ).unwrap();
+            }
+        }
+
+        for keys in [5, 6, 8, 9, 10] {
+            let records = play_records(&conn, Some(keys)).unwrap();
+            let ids = [keys * 10 + 1, keys * 10 + 2, keys * 10 + 3];
+            let weaknesses = training::detect_weaknesses(&records, 20);
+            let lane = weaknesses.iter().find(|w| w.key == "lane:3:spread").unwrap();
+            assert_eq!(lane.status, WeaknessStatus::Verified);
+            assert_eq!(lane.evidence.iter().rev().map(|point| point.play_id).collect::<Vec<_>>(), ids);
+            assert!((lane.recent_median - (keys * 2) as f64 * 1.4826).abs() < 1e-9);
+            let profile = profile::build_profile(&records, 104);
+            let balance = profile.iter().find(|d| d.key == "lane_balance").unwrap();
+            assert_eq!(balance.points.iter().map(|point| point.play_id).collect::<Vec<_>>(), ids);
+            assert!((balance.recent_median.unwrap() - (keys * 2 - 2) as f64 * 1.4826).abs() < 1e-9);
+        }
+        assert!(play_records(&conn, Some(7)).unwrap().is_empty());
+        let latest = play_records(&conn, None).unwrap();
+        assert_eq!(latest.iter().map(|p| p.play_id).collect::<Vec<_>>(), [101, 102, 103]);
+    }
+
+    #[test]
     fn exercise_list_shares_history_without_mixing_clip_and_manual_attempts() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         db::migrate(&conn).unwrap();
@@ -1066,7 +1064,8 @@ mod tests {
                     (2, 'chart-b', 'quaver_chart', '', '', 0, 0),
                     (3, 'replay-a', 'quaver_replay', '', '', 0, 0),
                     (4, 'replay-b', 'quaver_replay', '', '', 0, 0),
-                    (5, 'replay-c', 'quaver_replay', '', '', 0, 0);
+                    (5, 'replay-c', 'quaver_replay', '', '', 0, 0),
+                    (6, 'replay-d', 'quaver_replay', '', '', 0, 0);
              INSERT INTO charts(id, game, hash, title, artist, creator, difficulty_name, key_count,
                                 note_count, ln_count, length_ms, dominant_bpm, avg_nps, peak_nps,
                                 source_file_id, parser_version, is_practice)
@@ -1075,15 +1074,16 @@ mod tests {
              INSERT INTO exercises(id, created_at, weakness_key, metric_key, title, purpose, instructions_json,
                                    source_chart_id, practice_chart_id, rate, target_reps, rest_seconds,
                                    target_text, baseline_json, status, completed_at)
-             VALUES (1, 100, 'timing', 'spread', 'First', '', '[]', 1, 2, 1, 5, 0, '', '{}', 'completed', 200),
+             VALUES (1, 100, 'ln:co_hold_same_hand', 'ln:co_hold_same_hand', 'First', '', '[]', 1, 2, 1, 5, 0, 'old goal', '{\"median\":60.09615384615384}', 'completed', 200),
                     (2, 100, 'timing', 'spread', 'Second', '', '[]', 1, NULL, 1, 5, 0, '', '{}', 'active', NULL);
              INSERT INTO exercise_clips(exercise_id, chart_hash, pack_path, created_at)
              VALUES (1, 'clip', '', 100), (1, 'clip', '', 100);
              INSERT INTO plays(id, game, source_file_id, replay_hash, chart_hash, chart_id, player_name,
                                played_at, mods, mod_names, rate, recorded_json, status, parser_version, imported_at)
-             VALUES (3, 'quaver', 3, 'replay-a', 'source', 1, 'Player', 90, 0, '', 1, '{}', 'verified', 'v1', 90),
-                    (4, 'quaver', 4, 'replay-b', 'clip', 2, 'Player', 100, 0, '', 1, '{}', 'approximate', 'v1', 100),
-                    (5, 'quaver', 5, 'replay-c', 'clip', 2, 'Player', 200, 0, '', 1, '{}', 'verified', 'v1', 200);
+             VALUES (3, 'quaver', 3, 'replay-a', 'source', 1, 'Player', 90, 0, '', 1, '{\"accuracy\":98}', 'verified', 'v1', 90),
+                    (4, 'quaver', 4, 'replay-b', 'clip', 2, 'Player', 100, 0, '', 1, '{\"accuracy\":98}', 'approximate', 'v1', 100),
+                    (5, 'quaver', 5, 'replay-c', 'clip', 2, 'Player', 200, 0, '', 1, '{\"accuracy\":98}', 'verified', 'v1', 200),
+                    (6, 'quaver', 6, 'replay-d', 'source', 1, 'Player', 201, 0, '', 1, '{\"accuracy\":98}', 'verified', 'v1', 201);
              WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM seq WHERE i < 52)
              INSERT INTO exercise_attempts(exercise_id, logged_at, clean) SELECT 1, i, i % 2 FROM seq;",
         )
@@ -1091,18 +1091,45 @@ mod tests {
         let mut analysis = rhythm_core::analysis::analyse(&[], 1.0, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
         analysis.heads.n = 20;
         analysis.heads.mad = 5.0;
-        conn.execute(
-            "INSERT INTO play_derived(play_id, analysis_version, accuracy, ended_early, validation_json,
-                                      events_json, analysis_json, computed_at)
-             SELECT id, 'v1', 98, 0, '{}', '[]', ?1, 0 FROM plays",
-            [serde_json::to_string(&analysis).unwrap()],
-        )
-        .unwrap();
+        use rhythm_core::analysis::{CoHoldBucket, CoHoldStats};
+        for (id, n, rate) in [(3, 8, 0.125), (4, 4, 0.25), (5, 4, 0.0), (6, 8, 0.25)] {
+            analysis.co_hold = Some(CoHoldStats {
+                baseline_tap_dwell_ms: 40.0,
+                baseline_p90_dwell_ms: 50.0,
+                baseline_n: 50,
+                threshold_ms: 120.0,
+                co_onset_same_hand: CoHoldBucket { n, co_hold_rate: rate, ..Default::default() },
+                co_onset_opp_hand: CoHoldBucket::default(),
+                mid_hold_same_hand: CoHoldBucket::default(),
+                mid_hold_opp_hand: CoHoldBucket::default(),
+            });
+            conn.execute(
+                "INSERT INTO play_derived(play_id, analysis_version, accuracy, ended_early, validation_json,
+                                          events_json, analysis_json, computed_at)
+                 VALUES (?1, 'v1', 98, 0, '{}', '[]', ?2, 0)",
+                params![id, serde_json::to_string(&analysis).unwrap()],
+            ).unwrap();
+        }
 
         let exercises = list_exercises_inner(&conn).unwrap();
         let (second, first) = (&exercises[0], &exercises[1]);
         assert_eq!(first["id"], 1);
         assert_eq!(first["evaluation"]["baseline"]["n_plays"], 1);
+        assert_eq!(first["evaluation"]["baseline"]["median"], 12.5);
+        assert_eq!(first["coaching"]["baseline_median"], 60.09615384615384);
+        assert_eq!(first["coaching"]["threshold"], 35.0);
+        assert_eq!(first["evaluation"]["practice"]["median"], 25.0);
+        assert_eq!(first["retest_goal_met_at"], 201);
+        assert_eq!(first["target"], first["coaching"]["threshold_label"]);
+
+        let metric_key = "ln:co_hold_same_hand";
+        let plays = exercise_drill_plays(&conn, Some(1), Some(2), 100, Some(200), metric_key).unwrap();
+        assert_eq!(plays.len(), 1, "a linked clip that is also the practice chart counts once");
+        assert!(plays[0].is_clip);
+        let shared_coaching = exercise_coaching(metric_key, 1.0, 5, &first["baseline"], &plays);
+        assert_eq!(shared_coaching.auto_clean, 1);
+        assert_eq!(shared_coaching.graded_reps[0].tier, "clean");
+        assert_eq!(first["coaching"], serde_json::to_value(shared_coaching).unwrap());
         assert_eq!(first["evaluation"]["practice"]["n_plays"], 1);
         assert_eq!(first["imported_attempts"], 1);
         assert_eq!(first["manual_attempts"], 52);
@@ -1197,6 +1224,27 @@ mod tests {
         // 2 new post-completion plays still show the weakness -> needs_retest clears to false.
         let w2 = dummy_weakness("ln:co_hold_same_hand", &[(completed_at + 10_000, true), (completed_at + 20_000, true)]);
         assert_eq!(weakness_needs_retest(&w2, &history, now), (Some(completed_at), false));
+    }
+    #[test]
+    fn clean_retest_supersedes_old_weakness_evidence_until_it_recurs() {
+        let key = "ln:co_hold_same_hand";
+        let completed_at = 100_000;
+        let retest = completed_at + 1000;
+        let now = retest + DRILL_COOLDOWN_MS + 1;
+        let mut history = DrillHistory::default();
+        history.completed_by_weakness.insert(key.into(), completed_at);
+        history.clean_retest_by_weakness.insert(key.into(), retest);
+        let stale = dummy_weakness(key, &[(completed_at + 1, true), (retest, true), (retest + 1, false)]);
+        assert_eq!(weakness_needs_retest(&stale, &history, now), (Some(completed_at), true));
+        let recurring = dummy_weakness(key, &[(retest + 1, true), (retest + 2, true)]);
+        assert_eq!(weakness_needs_retest(&recurring, &history, now), (Some(completed_at), false));
+    }
+
+    #[test]
+    fn old_baseline_snapshots_use_captured_values_or_the_default() {
+        assert_eq!(stored_baseline_median(&json!({"values": [5.0,10.0,20.0]})), Some(10.0));
+        assert_eq!(stored_baseline_median(&json!({"median":10.0,"values": [3.0]})), Some(10.0));
+        assert_eq!(stored_baseline_median(&json!({})), None);
     }
 }
 

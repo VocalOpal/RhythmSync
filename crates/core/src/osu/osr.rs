@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::model::{InputEvent, InputKind, JudgementCounts};
 use crate::quaver::qr::decompress_lzma;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MAX_OSR_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_OSR_FRAMES: usize = 2_000_000;
@@ -50,10 +51,48 @@ pub struct OsuReplay {
     /// Unix epoch milliseconds.
     pub played_at_ms: i64,
     pub online_score_id: i64,
-    /// Custom speed from the lazer score JSON (e.g. DT at 1.2×), when present.
-    pub lazer_rate: Option<f64>,
+    #[serde(default)]
+    pub lazer_score: Option<LegacyReplaySoloScoreInfo>,
     pub frames: Vec<OsuFrame>,
     pub malformed_frames: usize,
+}
+
+/// The mania-relevant fields of ppy/osu's appended score info. Keep the original statistic
+/// keys and mod settings, including non-judgement results and settings we do not simulate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LegacyReplaySoloScoreInfo {
+    pub mods: Option<Vec<LazerMod>>,
+    pub statistics: Option<BTreeMap<String, u32>>,
+    pub maximum_statistics: BTreeMap<String, u32>,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LazerMod {
+    pub acronym: String,
+    #[serde(default)]
+    pub settings: LazerModSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LazerModSettings {
+    pub speed_change: Option<f64>,
+    pub overall_difficulty: Option<f64>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, SettingValue>,
+}
+
+/// JSON-compatible values for settings outside the reconstruction model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    List(Vec<SettingValue>),
+    Object(BTreeMap<String, SettingValue>),
+    Null,
 }
 
 struct Reader<'a> {
@@ -110,7 +149,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn parse_replay(bytes: &[u8]) -> Result<OsuReplay> {
+/// Decode replay data with the caller's JSON decoder. Desktop imports supply serde_json,
+/// which is already a dependency at that boundary.
+pub fn parse_replay(bytes: &[u8], decode: impl FnOnce(&[u8]) -> Result<LegacyReplaySoloScoreInfo>) -> Result<OsuReplay> {
     if bytes.len() > MAX_OSR_BYTES {
         return Err(Error::Format(format!("replay is larger than {} MiB", MAX_OSR_BYTES / (1024 * 1024))));
     }
@@ -132,7 +173,7 @@ pub fn parse_replay(bytes: &[u8]) -> Result<OsuReplay> {
     let score = r.i32()? as i64;
     let max_combo = r.u16()?;
     let perfect = r.u8()? != 0;
-    let mods = r.i32()? as u32;
+    let mut mods = r.i32()? as u32;
     let _life = r.string(MAX_OSR_BYTES)?;
     let ticks = r.i64()?;
     let played_at_ms = (ticks - TICKS_AT_UNIX_EPOCH) / 10_000;
@@ -148,16 +189,23 @@ pub fn parse_replay(bytes: &[u8]) -> Result<OsuReplay> {
     } else {
         0
     };
-    let lazer_rate = if version > FIRST_LAZER_VERSION {
-        r.i32()
-            .ok()
-            .filter(|&n| n > 0)
-            .and_then(|n| r.take(n as usize).ok())
-            .and_then(|blob| decompress_lzma(blob, "lazer score data").ok())
-            .and_then(|json| lazer_speed(&String::from_utf8_lossy(&json)))
+    let lazer_score = if version > FIRST_LAZER_VERSION && r.p < bytes.len() {
+        let len = r.i32()?;
+        if len < 0 {
+            return Err(Error::Format("negative lazer score data length".into()));
+        }
+        if len > 0 {
+            let json = decompress_lzma(r.take(len as usize)?, "lazer score data")?;
+            Some(decode(json.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&json))?)
+        } else {
+            None
+        }
     } else {
         None
     };
+    if let Some(score_mods) = lazer_score.as_ref().and_then(|score| score.mods.as_deref()) {
+        mods = score_mods.iter().fold(0, |bits, m| bits | mods::legacy_bit(&m.acronym));
+    }
 
     let (frames, malformed_frames) = if mode == MODE_MANIA && !compressed.is_empty() {
         parse_frames(&decompress_lzma(compressed, "replay frame stream")?)?
@@ -182,14 +230,14 @@ pub fn parse_replay(bytes: &[u8]) -> Result<OsuReplay> {
         mods,
         played_at_ms,
         online_score_id,
-        lazer_rate,
+        lazer_score,
         frames,
         malformed_frames,
     })
 }
 
 /// Mirrors `LegacyScoreDecoder.readLegacyReplay`: accumulate deltas, skip the RNG seed frame,
-/// drop stable's two (256, -500) lead-in frames, repair the first-frame ordering quirks and
+/// repair the first-frame ordering quirks, drop stable's two (256, -500) lead-in frames and
 /// discard frames that go back in time.
 fn parse_frames(raw: &[u8]) -> Result<(Vec<OsuFrame>, usize)> {
     let text = String::from_utf8_lossy(raw);
@@ -212,20 +260,13 @@ fn parse_frames(raw: &[u8]) -> Result<(Vec<OsuFrame>, usize)> {
             continue;
         }
         let w = parts[0].trim();
-        let delta = w.parse::<i64>().ok().or_else(|| w.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.round() as i64));
+        let delta = w.parse::<i64>().ok().or_else(|| w.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.round_ties_even() as i64));
         let (Some(delta), Ok(x), Ok(y)) = (delta, parts[1].trim().parse::<f64>(), parts[2].trim().parse::<f64>()) else {
             malformed += 1;
             continue;
         };
         t = t.saturating_add(delta);
         parsed.push((t, x, y));
-    }
-    let lead_in = |f: &(i64, f64, f64)| f.1 == 256.0 && f.2 == -500.0;
-    if parsed.len() > 1 && lead_in(&parsed[1]) {
-        parsed.remove(1);
-    }
-    if !parsed.is_empty() && lead_in(&parsed[0]) {
-        parsed.remove(0);
     }
     if parsed.len() > 1 && parsed[1].0 < parsed[0].0 {
         parsed[1].0 = parsed[0].0;
@@ -235,42 +276,23 @@ fn parse_frames(raw: &[u8]) -> Result<(Vec<OsuFrame>, usize)> {
         parsed[0].0 = parsed[2].0;
         parsed[1].0 = parsed[2].0;
     }
+    let lead_in = |f: &(i64, f64, f64)| f.1 == 256.0 && f.2 == -500.0;
+    if parsed.get(1).is_some_and(lead_in) {
+        parsed.remove(1);
+    }
+    if parsed.first().is_some_and(lead_in) {
+        parsed.remove(0);
+    }
     let mut frames: Vec<OsuFrame> = Vec::with_capacity(parsed.len());
     for (time, x, _) in parsed {
-        if frames.last().is_some_and(|f| (time as i32) < f.time) {
+        let time = time.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        if frames.last().is_some_and(|f| time < f.time) {
             continue;
         }
         let keys = if x.is_finite() && x >= 0.0 { (x as u64 as u32) & MANIA_KEY_MASK } else { 0 };
-        frames.push(OsuFrame { time: time.clamp(i32::MIN as i64, i32::MAX as i64) as i32, keys });
+        frames.push(OsuFrame { time, keys });
     }
     Ok((frames, malformed))
-}
-
-/// Pull a custom speed (`"speed_change": 1.2`) for DT/NC/HT/DC out of lazer's score JSON
-/// without a JSON dependency. Returns `None` when no rate mod carries a custom speed.
-fn lazer_speed(json: &str) -> Option<f64> {
-    for acronym in ["DT", "NC", "HT", "DC"] {
-        let key = format!("\"acronym\":\"{acronym}\"");
-        let compact: String = json.chars().filter(|c| !c.is_whitespace()).collect();
-        let Some(pos) = compact.find(&key) else { continue };
-        let rest = &compact[pos..];
-        let obj_end = rest.find('}').map(|i| {
-            // settings is a nested object: extend to the closing brace of the mod object.
-            rest[i + 1..].find('}').map_or(i, |j| i + 1 + j)
-        });
-        let scope = &rest[..obj_end.unwrap_or(rest.len()).min(rest.len())];
-        if let Some(sp) = scope.find("\"speed_change\":") {
-            let num: String = scope[sp + 15..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if let Ok(v) = num.parse::<f64>()
-                && v.is_finite()
-                && v > 0.0
-            {
-                return Some(v);
-            }
-        }
-        return Some(if acronym == "HT" || acronym == "DC" { 0.75 } else { 1.5 });
-    }
-    None
 }
 
 impl OsuReplay {
@@ -279,11 +301,62 @@ impl OsuReplay {
     }
 
     pub fn rate(&self) -> f64 {
-        self.lazer_rate.unwrap_or_else(|| mods::rate_from_mods(self.mods))
+        self.lazer_mods()
+            .iter()
+            .find_map(|m| {
+                let default = match m.acronym.as_str() {
+                    "DT" | "NC" => 1.5,
+                    "HT" | "DC" => 0.75,
+                    _ => return None,
+                };
+                Some(m.settings.speed_change.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(default))
+            })
+            .unwrap_or_else(|| mods::rate_from_mods(self.mods))
+    }
+
+    fn lazer_mods(&self) -> &[LazerMod] {
+        self.lazer_score.as_ref().and_then(|score| score.mods.as_deref()).unwrap_or_default()
+    }
+
+    pub fn has_lazer_mod(&self, acronym: &str) -> bool {
+        self.lazer_mods().iter().any(|m| m.acronym == acronym)
+    }
+
+    pub fn overall_difficulty_override(&self) -> Option<f64> {
+        self.lazer_mods().iter().find(|m| m.acronym == "DA")?.settings.overall_difficulty
+    }
+
+    pub fn mod_names(&self) -> Vec<&str> {
+        if self.lazer_score.as_ref().is_some_and(|score| score.mods.is_some()) {
+            self.lazer_mods()
+                .iter()
+                .map(|m| m.acronym.as_str())
+                .filter(|&m| !(m == "SD" && self.mods & mods::PERFECT != 0 || m == "DT" && self.mods & mods::NIGHTCORE != 0))
+                .collect()
+        } else {
+            mods::mod_names(self.mods)
+        }
+    }
+
+    pub fn unsupported_mods(&self) -> Vec<&str> {
+        let mut unsupported = mods::unsupported_mods(self.mods);
+        unsupported.extend(self.lazer_mods().iter().map(|m| m.acronym.as_str()).filter(|m| mods::unsupported_lazer_mod(m)));
+        unsupported
     }
 
     /// The game's own counts in RhythmSync's tier order (MAX, 300, 200, 100, 50, miss).
     pub fn recorded_counts(&self) -> JudgementCounts {
+        if let Some(stats) = self.lazer_score.as_ref().and_then(|s| s.statistics.as_ref()) {
+            let count = |key| stats.get(key).copied().unwrap_or(0);
+            return JudgementCounts {
+                marv: count("perfect"),
+                perf: count("great"),
+                great: count("good"),
+                good: count("ok"),
+                okay: count("meh"),
+                miss: count("miss"),
+            };
+        }
         JudgementCounts {
             marv: self.count_geki as u32,
             perf: self.count_300 as u32,
@@ -379,6 +452,10 @@ pub fn encode_fixture(r: &OsuReplay) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn decode(bytes: &[u8]) -> Result<LegacyReplaySoloScoreInfo> {
+        serde_json::from_slice(bytes).map_err(|err| Error::Format(err.to_string()))
+    }
+
     pub(crate) fn sample() -> OsuReplay {
         OsuReplay {
             mode: MODE_MANIA,
@@ -398,8 +475,14 @@ mod tests {
             mods: mods::MIRROR,
             played_at_ms: 1_764_200_000_000,
             online_score_id: 0,
-            lazer_rate: None,
-            frames: vec![OsuFrame { time: 1000, keys: 0b0001 }, OsuFrame { time: 1060, keys: 0 }, OsuFrame { time: 1500, keys: 0b1010 }, OsuFrame { time: 1580, keys: 0b0010 }, OsuFrame { time: 1700, keys: 0 }],
+            lazer_score: None,
+            frames: vec![
+                OsuFrame { time: 1000, keys: 0b0001 },
+                OsuFrame { time: 1060, keys: 0 },
+                OsuFrame { time: 1500, keys: 0b1010 },
+                OsuFrame { time: 1580, keys: 0b0010 },
+                OsuFrame { time: 1700, keys: 0 },
+            ],
             malformed_frames: 0,
         }
     }
@@ -407,7 +490,7 @@ mod tests {
     #[test]
     fn round_trips_header_counts_timestamp_and_frames() {
         let src = sample();
-        let parsed = parse_replay(&encode_fixture(&src)).unwrap();
+        let parsed = parse_replay(&encode_fixture(&src), decode).unwrap();
         assert_eq!(parsed.mode, MODE_MANIA);
         assert_eq!(parsed.beatmap_md5, src.beatmap_md5);
         assert_eq!(parsed.player_name, "tester");
@@ -426,16 +509,50 @@ mod tests {
 
     #[test]
     fn rejects_garbage_and_truncation() {
-        assert!(parse_replay(&[9, 0, 0, 0, 0]).is_err());
+        assert!(parse_replay(&[9, 0, 0, 0, 0], decode).is_err());
         let bytes = encode_fixture(&sample());
-        assert!(parse_replay(&bytes[..bytes.len() / 2]).is_err());
+        assert!(parse_replay(&bytes[..bytes.len() / 2], decode).is_err());
     }
 
     #[test]
-    fn reads_lazer_custom_speed() {
-        let json = r#"{"mods":[{"acronym":"DT","settings":{"speed_change":1.2}},{"acronym":"MR"}]}"#;
-        assert_eq!(lazer_speed(json), Some(1.2));
-        assert_eq!(lazer_speed(r#"{"mods":[{"acronym":"HT"}]}"#), Some(0.75));
-        assert_eq!(lazer_speed(r#"{"mods":[{"acronym":"MR"}]}"#), None);
+    fn repairs_first_frame_order_before_dropping_lead_in() {
+        let (frames, _) = parse_frames(b"100|256|-500|0,-50|1|0|0,20|0|0|0,40|2|0|0,").unwrap();
+        assert_eq!(frames.iter().map(|f| (f.time, f.keys)).collect::<Vec<_>>(), [(100, 1), (110, 2)]);
+    }
+
+    #[test]
+    fn reads_lazer_score_info_from_compressed_replay() {
+        let mut bytes = encode_fixture(&OsuReplay { version: FIRST_LAZER_VERSION + 1, ..sample() });
+        let json = br#"{
+            "mods": [
+                {"settings":{"speed_change":1.2e0},"acronym":"DT"},
+                {"acronym":"CL"},
+                {"acronym":"DA","settings":{"overall_difficulty":8.25}},
+                {"acronym":"WU"},{"acronym":"WD"},{"acronym":"AS"},
+                {"acronym":"HO"},{"acronym":"IN"},{"acronym":"NR"},
+                {"acronym":"10K"},{"acronym":"SD"},{"acronym":"PF"},{"acronym":"SV2"}
+            ],
+            "statistics":{"perfect":70000,"great":2,"good":3,"ok":4,"meh":5,"miss":6,"combo_break":9},
+            "maximum_statistics":{"perfect":70100,"ignore_hit":9},
+            "client_version":"20260101"
+        }"#;
+        let mut blob = Vec::new();
+        lzma_rs::lzma_compress(&mut json.as_slice(), &mut blob).unwrap();
+        bytes.extend_from_slice(&(blob.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(&blob);
+
+        let replay = parse_replay(&bytes, decode).unwrap();
+        assert_eq!(replay.rate(), 1.2);
+        assert_eq!(replay.mods, mods::DOUBLE_TIME | mods::SUDDEN_DEATH | mods::PERFECT | mods::SCORE_V2);
+        assert_eq!(replay.overall_difficulty_override(), Some(8.25));
+        assert!(replay.has_lazer_mod("CL"));
+        assert!(replay.mod_names().contains(&"10K"));
+        assert!(!replay.mod_names().contains(&"SD"));
+        assert_eq!(replay.unsupported_mods(), ["WU", "WD", "AS", "HO", "IN", "NR"]);
+        assert_eq!(replay.recorded_counts().as_array(), [70_000, 2, 3, 4, 5, 6]);
+        let score = replay.lazer_score.unwrap();
+        assert_eq!(score.statistics.unwrap()["combo_break"], 9);
+        assert_eq!(score.maximum_statistics["perfect"], 70_100);
+        assert_eq!(score.maximum_statistics["ignore_hit"], 9);
     }
 }

@@ -50,18 +50,6 @@ export const ITarget = (p: P) => (
   </svg>
 );
 
-/** 4K mania keyboard / hardware rig icon. */
-export const IGamepad = (p: P) => (
-  <svg {...base} {...p}>
-    <rect x="2.8" y="6" width="18.4" height="12" rx="2.6" fill="currentColor" fillOpacity="0.12" />
-    <rect x="5.5" y="9" width="2.6" height="2.6" rx="0.7" fill="currentColor" stroke="none" />
-    <rect x="9.1" y="9" width="2.6" height="2.6" rx="0.7" fill="currentColor" stroke="none" />
-    <rect x="12.7" y="9" width="2.6" height="2.6" rx="0.7" fill="currentColor" stroke="none" />
-    <rect x="16.3" y="9" width="2.6" height="2.6" rx="0.7" fill="currentColor" stroke="none" />
-    <path d="M7.5 14.8h9" />
-  </svg>
-);
-
 export const ISettings = (p: P) => (
   <svg {...base} {...p}>
     <circle cx="12" cy="12" r="3.2" fill="currentColor" fillOpacity="0.18" />
@@ -106,44 +94,12 @@ export const ISync = (p: P) => (
 );
 
 export const IArrow = (p: P) => (<svg {...base} {...p}><path d="M5 12h14M13 6l6 6-6 6" /></svg>);
-export const IChevron = (p: P) => (<svg {...base} {...p}><path d="m9 6 6 6-6 6" /></svg>);
 export const IBack = (p: P) => (<svg {...base} {...p}><path d="m15 6-6 6 6 6" /></svg>);
 export const IMin = (p: P) => (<svg {...base} {...p}><path d="M5 12h14" /></svg>);
 export const IMax = (p: P) => (<svg {...base} {...p}><rect x="5.5" y="5.5" width="13" height="13" rx="1.8" /></svg>);
 export const IClose = (p: P) => (<svg {...base} {...p}><path d="M6 6l12 12M18 6 6 18" /></svg>);
 
-export const IHeadphones = (p: P) => (
-  <svg {...base} {...p}>
-    <path d="M4 15v-3a8 8 0 0 1 16 0v3" />
-    <rect x="3.5" y="14" width="4.2" height="6" rx="1.6" fill="currentColor" fillOpacity="0.16" />
-    <rect x="16.3" y="14" width="4.2" height="6" rx="1.6" fill="currentColor" fillOpacity="0.16" />
-  </svg>
-);
-
-export const IEye = (p: P) => (
-  <svg {...base} {...p}>
-    <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" fill="currentColor" fillOpacity="0.1" />
-    <circle cx="12" cy="12" r="2.8" fill="currentColor" fillOpacity="0.22" />
-  </svg>
-);
-
-export const IMic = (p: P) => (
-  <svg {...base} {...p}>
-    <rect x="9" y="3.5" width="6" height="11" rx="3" fill="currentColor" fillOpacity="0.16" />
-    <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5" />
-  </svg>
-);
-
 export const ICheck = (p: P) => (<svg {...base} {...p}><path d="m5 12.5 4.5 4.5L19 7.5" /></svg>);
-export const IPlus = (p: P) => (<svg {...base} {...p}><path d="M12 5v14M5 12h14" /></svg>);
-export const IInfo = (p: P) => (<svg {...base} {...p}><circle cx="12" cy="12" r="8.5" fill="currentColor" fillOpacity="0.12" /><path d="M12 11v5M12 8h.01" /></svg>);
-
-export const IKeyboard = (p: P) => (
-  <svg {...base} {...p}>
-    <rect x="2.5" y="6" width="19" height="12" rx="2.4" fill="currentColor" fillOpacity="0.12" />
-    <path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M7.5 14h9" />
-  </svg>
-);
 
 export const IPlay = (p: P) => (
   <svg {...base} {...p}>
@@ -197,12 +153,6 @@ export const ISliders = (p: P) => (
   </svg>
 );
 
-export const IWaveform = (p: P) => (
-  <svg {...base} {...p}>
-    <path d="M3 12h2.5l2-5.5 3 11 2.5-8 2 4.5 1.5-2H21" />
-  </svg>
-);
-
 export const IZoomIn = (p: P) => (
   <svg {...base} {...p}>
     <circle cx="10.5" cy="10.5" r="6" fill="currentColor" fillOpacity="0.1" />
@@ -214,5 +164,23 @@ export const IZoomOut = (p: P) => (
   <svg {...base} {...p}>
     <circle cx="10.5" cy="10.5" r="6" fill="currentColor" fillOpacity="0.1" />
     <path d="m15 15 5 5M8 10.5h5" />
+  </svg>
+);
+
+/** Research Lab flask / controlled experiment icon. */
+export const ILab = (p: P) => (
+  <svg {...base} {...p}>
+    <path d="M9.5 3.5h5M10.5 3.5v5.2L5.4 17.8a2 2 0 0 0 1.75 2.95h9.7a2 2 0 0 0 1.75-2.95l-5.1-9.1V3.5" />
+    <path d="M7.6 15.2h8.8l1.6 2.8a1.2 1.2 0 0 1-1.05 1.8h-9.9A1.2 1.2 0 0 1 6 18l1.6-2.8Z" fill="currentColor" fillOpacity="0.18" stroke="none" />
+    <path d="M8.2 14.5h7.6" strokeOpacity="0.7" />
+  </svg>
+);
+
+/** Contextual right-side inspector drawer toggle icon. */
+export const IInspector = (p: P) => (
+  <svg {...base} {...p}>
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2" fill="currentColor" fillOpacity="0.08" />
+    <path d="M14.5 4.5v15" />
+    <path d="M16.8 9h1.4M16.8 12h1.4" strokeOpacity="0.7" />
   </svg>
 );

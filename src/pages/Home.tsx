@@ -1,6 +1,9 @@
+// Today — Personal Coaching Overview (Concept A: Personal Coach + Concept D: Rhythm Companion).
+// Enforces the Today information budget: one dominant priority, three honest supporting metrics,
+// a data-derived recent timing cadence strip, and recent activity journal.
 import { open } from "@tauri-apps/plugin-dialog";
 import { useState } from "react";
-import { IAnalysis, IArrow, IFolder, IPlay, IProgress, ISync, ITarget, ITraining } from "../components/Icons";
+import { IAnalysis, IArrow, IFolder, IPlay } from "../components/Icons";
 import {
   Cover,
   Empty,
@@ -8,15 +11,13 @@ import {
   Grade,
   Loading,
   OverflowMenu,
-  SignedTimingGauge,
-  Status,
-  TelemetryStrip,
+  TimingCadenceStrip,
   useLoad,
   useNav,
   type Page,
 } from "../components/ui";
 import { api } from "../lib/api";
-import { fmtDateTime, fmtNum } from "../lib/format";
+import { fmtDateTime, fmtMs, fmtNum } from "../lib/format";
 import { describeReport, pickAndImport, syncAllGames } from "../lib/importing";
 
 export function Home() {
@@ -25,11 +26,11 @@ export function Home() {
   const [busy, setBusy] = useState(false);
   const [choosingFolder, setChoosingFolder] = useState(false);
 
-  const run = async (fn: () => Promise<any>) => {
+  const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
       const r = await fn();
-      if (r) nav.toast(describeReport(r));
+      if (r && typeof r === "object" && "imported" in r) nav.toast(describeReport(r as never));
       nav.bump();
     } catch (e) {
       nav.toast(String(e), "err");
@@ -53,82 +54,156 @@ export function Home() {
     }
   };
 
-  if (error) return <div className="page-inner"><ErrorNote error={error} /></div>;
+  if (error) return <div className="page-calm"><ErrorNote error={error} /></div>;
   if (!data) return <Loading />;
 
   const [home, info, growth] = data;
+  const displayName = nav.settings.display_name?.trim();
   const liveWatchOn = nav.settings.auto_sync_quaver !== "0" && (Boolean(info.quaver_dir) || Boolean(info.games?.includes("osu_mania")));
   const latestPlay = home.recent[0] ?? null;
 
   const onboardingSteps: { done: boolean; label: string; act: () => void }[] = [
-    { done: Boolean(info.quaver_dir), label: "Connect Quaver folder", act: () => nav.go("devices", undefined, "quaver") },
-    { done: home.total_plays > 0, label: "Import your replays", act: () => void run(syncAllGames) },
-    { done: !home.calibration_tasks.some((t) => t.key === "audio_tap" || t.key === "visual_tap"), label: "Run a tap calibration test", act: () => nav.go("calibration", undefined, "taps") },
-    { done: home.active_exercises.length > 0 || home.validated_plays >= 5, label: "Start a focused weakness drill", act: () => nav.go("training", undefined, "drills") },
+    { done: Boolean(info.quaver_dir) || Boolean(info.games?.includes("osu_mania")), label: "Connect game folder", act: () => nav.goGames("quaver") },
+    { done: home.total_plays > 0, label: "Import replays", act: () => void run(syncAllGames) },
+    { done: !home.calibration_tasks.some((t) => t.key === "audio_tap" || t.key === "visual_tap"), label: "Run a tap test", act: () => nav.go("calibration", undefined, "taps") },
+    { done: home.active_exercises.length > 0 || home.validated_plays >= 5, label: "Start a focused drill", act: () => nav.go("training", undefined, "drills") },
   ];
   const pendingSteps = onboardingSteps.filter((s) => !s.done);
+
+  // Real supporting metrics (never conflate a single play with an aggregate window).
   const accCmp = growth.comparisons.find((c) => c.key === "accuracy") ?? null;
+  const biasCmp = growth.comparisons.find((c) => c.key === "bias") ?? null;
   const spreadCmp = growth.comparisons.find((c) => c.key === "spread") ?? null;
 
+  const measurableRecent = home.recent.filter((p) => p.bias != null && Number.isFinite(p.bias));
+  const earlyRecentCount = measurableRecent.filter((p) => p.bias! < -6).length;
+  const lateRecentCount = measurableRecent.filter((p) => p.bias! > 6).length;
+  const timingPatternNote =
+    measurableRecent.length >= 2
+      ? earlyRecentCount === measurableRecent.length
+        ? `Early in all ${measurableRecent.length} recent measurable plays`
+        : lateRecentCount === measurableRecent.length
+          ? `Late in all ${measurableRecent.length} recent measurable plays`
+          : earlyRecentCount > measurableRecent.length / 2
+            ? `Early in ${earlyRecentCount} of last ${measurableRecent.length} plays`
+            : lateRecentCount > measurableRecent.length / 2
+              ? `Late in ${lateRecentCount} of last ${measurableRecent.length} plays`
+              : `Mixed direction across last ${measurableRecent.length} plays`
+      : latestPlay?.game_offset_ms != null
+        ? `Game offset ${latestPlay.game_offset_ms} ms`
+        : "Note-head median";
+
+  const activeDrill = home.active_exercises[0] ?? null;
+  const topWeakness = home.weaknesses[0] ?? null;
+
+  const runPrimaryAction = () => {
+    const action = home.next.action;
+    if (action === "scan") {
+      void run(syncAllGames);
+    } else if (action === "devices") {
+      nav.goGames("profiles");
+    } else if (action === "training") {
+      nav.go("training", undefined, activeDrill ? "drills" : "today");
+    } else if (action === "calibration") {
+      nav.go("calibration", undefined, "offset");
+    } else {
+      nav.go(action as Page);
+    }
+  };
+
+  const primaryCtaLabel =
+    home.next.action === "scan"
+      ? busy ? "Syncing…" : "Sync replays"
+      : activeDrill
+        ? "Continue drill"
+        : home.next.action === "training"
+          ? "Start today's practice"
+          : home.next.action === "calibration"
+            ? "Open Calibration Lab"
+            : home.next.action === "devices"
+              ? "Set up hardware profile"
+              : "Browse plays";
+
+  const heroEyebrow = activeDrill
+    ? `Active drill · ${activeDrill.auto_reps ?? 0}/${activeDrill.target_reps} reps`
+    : topWeakness
+      ? `Primary focus · ${home.key_count ? `${home.key_count}K · ` : ""}${topWeakness.plays_present}/${topWeakness.plays_eligible} recent plays`
+      : home.total_plays === 0
+        ? "Getting started"
+        : "Today's focus";
+
+  // Metric 1: Accuracy (aggregate window if available, else explicitly labelled latest play)
+  const hasAccWindow = accCmp?.now != null && Number.isFinite(accCmp.now);
+  const accVal = hasAccWindow
+    ? `${accCmp!.now!.toFixed(1)}%`
+    : latestPlay
+      ? `${latestPlay.accuracy.toFixed(2)}%`
+      : "—";
+  const accLabel = hasAccWindow ? `Recent median (${growth.window} plays)` : "Latest play accuracy";
+  const accDiff = accCmp?.diff?.estimate;
+  const accSub =
+    hasAccWindow && accDiff != null && Number.isFinite(accDiff)
+      ? `${accDiff >= 0 ? "+" : "−"}${Math.abs(accDiff).toFixed(1)} pp vs earlier ${growth.window} plays`
+      : hasAccWindow && accCmp?.sentence
+        ? accCmp.sentence
+        : latestPlay
+          ? `${latestPlay.title} · ${latestPlay.grade}`
+          : "Sync replays to measure";
+
+  // Metric 2: Timing bias (aggregate window if available, else latest play)
+  const hasBiasWindow = biasCmp?.now != null && Number.isFinite(biasCmp.now);
+  const biasRaw = hasBiasWindow ? biasCmp!.now! : latestPlay?.bias ?? null;
+  const biasVal = biasRaw != null ? fmtMs(biasRaw) : "—";
+  const biasTone =
+    biasRaw == null
+      ? undefined
+      : Math.abs(biasRaw) <= 6
+        ? "good"
+        : Math.abs(biasRaw) > 15
+          ? "warn"
+          : "accent";
+  const biasLabel = hasBiasWindow ? `Timing centre (${growth.window} plays)` : "Latest timing centre";
+
+  // Metric 3: Spread (MAD)
+  const hasSpreadWindow = spreadCmp?.now != null && Number.isFinite(spreadCmp.now);
+  const spreadVal = hasSpreadWindow
+    ? `${fmtNum(spreadCmp!.now!)} ms`
+    : latestPlay?.spread != null
+      ? `${fmtNum(latestPlay.spread)} ms`
+      : "—";
+  const spreadLabel = hasSpreadWindow ? `Consistency · MAD (${growth.window} plays)` : "Latest spread (MAD)";
+  const spreadDiff = spreadCmp?.diff?.estimate;
+  const spreadSub =
+    hasSpreadWindow && spreadDiff != null && Number.isFinite(spreadDiff)
+      ? `${spreadDiff <= 0 ? "Tighter by" : "Wider by"} ${Math.abs(spreadDiff).toFixed(1)} ms vs earlier`
+      : hasSpreadWindow && spreadCmp?.sentence
+        ? spreadCmp.sentence
+        : "Lower is tighter";
+
   return (
-    <div className="page-inner">
+    <div className="page-calm">
       {home.hero_image && (
         <div className="home-hero-strip" aria-hidden="true">
           <img src={home.hero_image} alt="" />
         </div>
       )}
 
-      {/* Studio Header: Latest play focal identity or intake */}
-      <header className="page-header">
-        <div className="page-header-copy">
-          <div className="meta-line" style={{ marginBottom: 6 }}>
-            <span className={`live-dot-label ${liveWatchOn ? "on" : ""}`}>
-              <i aria-hidden="true" />
-              {liveWatchOn ? "Live sync active" : info.quaver_dir ? "Manual sync" : "Quaver not connected"}
-            </span>
-            <span className="sep">·</span>
-            <span className="mono">{home.validated_plays}/{home.total_plays} validated plays</span>
-            {growth.latest_sitting && (
-              <>
-                <span className="sep">·</span>
-                <span>Latest sitting: {growth.latest_sitting.runs.length} plays</span>
-              </>
-            )}
-          </div>
-          {latestPlay ? (
-            <>
-              <h1 className="page-title">{latestPlay.title}</h1>
-              <p className="page-sub">
-                {latestPlay.artist} · {latestPlay.key_count ?? "?"}K {latestPlay.difficulty_name}
-                {latestPlay.rate !== 1 ? ` · ${latestPlay.rate}×` : ""} · {fmtDateTime(latestPlay.played_at)}
-              </p>
-            </>
-          ) : (
-            <>
-              <h1 className="page-title">RhythmSync</h1>
-              <p className="page-sub">Local-first replay verification, timing calibration, and adaptive Quaver practice.</p>
-            </>
-          )}
+      {/* Quiet status line — Linear restraint, zero redundant title header */}
+      <div className="today-top">
+        <div className="today-greeting">
+          {displayName && <span style={{ color: "var(--text)", fontWeight: 550 }}>{displayName}</span>}
+          {displayName && <span className="sep">·</span>}
+          <span className={`live-dot-label ${liveWatchOn ? "on" : ""}`}>
+            <i aria-hidden="true" />
+            {liveWatchOn ? "Live sync active" : info.quaver_dir ? "Manual sync" : "No game folder connected"}
+          </span>
+          <span className="sep">·</span>
+          <span className="mono">{home.validated_plays.toLocaleString()} validated {home.key_count ? `${home.key_count}K ` : ""}plays</span>
         </div>
-        <div className="page-header-actions">
-          {latestPlay && (
-            <>
-              <button type="button" className="btn primary" onClick={() => nav.go("session", latestPlay.id, "review")}>
-                <IAnalysis /> Review play
-              </button>
-              <button type="button" className="btn" onClick={() => nav.go("session", latestPlay.id, "replay")}>
-                <IPlay /> Replay Studio
-              </button>
-            </>
-          )}
-          {!info.quaver_dir && (
-            <button type="button" className={`btn ${latestPlay ? "" : "primary"}`} disabled={busy || choosingFolder} onClick={() => void chooseQuaver()}>
-              <IFolder /> Choose Quaver folder
-            </button>
-          )}
-          {(!latestPlay || !info.quaver_dir) && (
-            <button type="button" className={`btn ${info.quaver_dir ? "primary" : ""}`} disabled={busy || choosingFolder} onClick={() => void run(syncAllGames)}>
-              <ISync /> {busy ? "Syncing…" : "Sync Quaver"}
+        <div className="row" style={{ gap: 6 }}>
+          {!info.quaver_dir && !info.games?.includes("osu_mania") && (
+            <button type="button" className="btn small" disabled={busy || choosingFolder} onClick={() => void chooseQuaver()}>
+              <IFolder /> Connect Quaver
             </button>
           )}
           <OverflowMenu
@@ -140,93 +215,147 @@ export function Home() {
             ]}
           />
         </div>
-      </header>
+      </div>
 
-      {/* Four-reading telemetry strip for the latest play */}
-      {latestPlay ? (
-        <section className="band" aria-label="Latest play measurements" style={{ marginBottom: 20 }}>
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-            <div className="row" style={{ gap: 8 }}>
-              <Grade g={latestPlay.grade} />
-              <Status s={latestPlay.status} />
-            </div>
-            <button type="button" className="btn ghost small" onClick={() => nav.go("session", latestPlay.id, "technical")}>
-              Technical details <IArrow />
-            </button>
+      {/* LEVEL 1 & 2: Single Dominant Coaching Priority */}
+      <section className="coach-hero" aria-label="Today's primary coaching priority">
+        <div className="coach-hero-eyebrow">
+          <span>{heroEyebrow}</span>
+        </div>
+        <h1 className="coach-hero-title">{home.next.title}</h1>
+        <p className="coach-hero-detail">{home.next.detail}</p>
+        <div className="coach-hero-actions">
+          <button type="button" className="btn primary" disabled={busy} onClick={runPrimaryAction}>
+            {primaryCtaLabel} <IArrow />
+          </button>
+          {latestPlay && (
+            <>
+              <button type="button" className="btn" onClick={() => nav.go("session", latestPlay.id, "review")}>
+                <IAnalysis /> Review latest play
+              </button>
+              <button type="button" className="btn ghost" onClick={() => nav.go("session", latestPlay.id, "replay")}>
+                <IPlay /> Replay Studio
+              </button>
+            </>
+          )}
+        </div>
+      </section>
+
+      {/* Budget: Three Supporting Metrics (real measurements only) */}
+      {home.total_plays > 0 ? (
+        <section className="coach-metrics" aria-label="Supporting performance metrics">
+          <div className="coach-metric">
+            <span className="coach-metric-label">{accLabel}</span>
+            <span className="coach-metric-val">{accVal}</span>
+            <span className="coach-metric-sub">{accSub}</span>
           </div>
-          <TelemetryStrip
-            items={[
-              {
-                label: "Accuracy",
-                value: `${latestPlay.accuracy.toFixed(2)}%`,
-                sub: accCmp && accCmp.now != null ? `Recent median ${accCmp.now.toFixed(1)}%` : `${latestPlay.max_combo}× max combo`,
-              },
-              {
-                label: "Timing bias",
-                value: <SignedTimingGauge value={latestPlay.bias} span={40} width={116} />,
-                sub: latestPlay.game_offset_ms != null ? `Quaver offset ${latestPlay.game_offset_ms} ms` : "Note-head median",
-              },
-              {
-                label: "Spread (MAD)",
-                value: latestPlay.spread != null ? `${fmtNum(latestPlay.spread)} ms` : "—",
-                sub: spreadCmp && spreadCmp.now != null ? `Recent median ${spreadCmp.now.toFixed(1)} ms` : "Lower is tighter",
-              },
-              {
-                label: "Misses",
-                value: String(latestPlay.counts[5] ?? 0),
-                tone: (latestPlay.counts[5] ?? 0) === 0 ? "good" : (latestPlay.counts[5] ?? 0) > 10 ? "bad" : "default",
-                sub: `${latestPlay.counts.reduce((a, b) => a + b, 0).toLocaleString()} judged`,
-              },
-            ]}
-          />
+          <div className="coach-metric">
+            <span className="coach-metric-label">{biasLabel}</span>
+            <span className={`coach-metric-val ${biasTone ?? ""}`}>{biasVal}</span>
+            <span className="coach-metric-sub">{timingPatternNote}</span>
+          </div>
+          <div className="coach-metric">
+            <span className="coach-metric-label">{spreadLabel}</span>
+            <span className="coach-metric-val">{spreadVal}</span>
+            <span className="coach-metric-sub">{spreadSub}</span>
+          </div>
         </section>
       ) : (
-        <section className="card" style={{ marginBottom: 20 }}>
+        <section className="card" style={{ marginBottom: 22 }}>
           <Empty title="No plays imported yet">
             <p className="small muted" style={{ margin: "0 0 14px" }}>
               Connect your Quaver or osu! folder, or import local replays and charts (.qr/.qua, .osr/.osu). Everything stays offline on this computer.
             </p>
             <div className="row" style={{ justifyContent: "center", gap: 8 }}>
+              <button type="button" className="btn primary" disabled={busy || choosingFolder} onClick={() => void chooseQuaver()}>
+                <IFolder /> Connect Quaver folder
+              </button>
               <button type="button" className="btn" disabled={busy} onClick={() => void run(pickAndImport)}>
-                <IFolder /> Import files
+                Import files
               </button>
             </div>
           </Empty>
         </section>
       )}
 
-      {/* Single Actionable Recommendation Row */}
-      <section className="action-strip" aria-label="Recommended next step">
-        <div className="action-strip-copy">
-          <div className="meta-line" style={{ marginBottom: 4 }}>
-            <span className="eyebrow">Next step</span>
-            {home.active_exercises.length > 0 && home.active_exercises[0].auto_reps != null && (
-              <>
-                <span className="sep">·</span>
-                <span className="mono">{home.active_exercises[0].auto_reps}/{home.active_exercises[0].target_reps} drill reps</span>
-              </>
-            )}
+      {/* Data-Derived Rhythm Motif: Recent Timing Cadence across real plays */}
+      {measurableRecent.length >= 2 && (
+        <section className="band" style={{ marginBottom: 20 }} aria-label="Recent timing pattern">
+          <div className="section-head" style={{ marginBottom: 10 }}>
+            <h3>Recent timing cadence</h3>
+            <span className="faint xs">Each tick is a recent play · rose marks latest</span>
+            <span className="grow" />
+            <button type="button" className="btn ghost small" onClick={() => nav.go("calibration", undefined, "offset")}>
+              Offset lab <IArrow />
+            </button>
           </div>
-          <h2>{home.next.title}</h2>
-          <p>{home.next.detail}</p>
-        </div>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={busy}
-          onClick={() => (home.next.action === "scan" ? void run(syncAllGames) : nav.go(home.next.action as Page))}
-        >
-          Open <IArrow />
-        </button>
-      </section>
+          <TimingCadenceStrip
+            plays={home.recent}
+            onSelectPlay={(id) => nav.go("session", id, "review")}
+          />
+        </section>
+      )}
 
-      {/* Compact Setup Checklist (only while steps remain) */}
+      {/* Chronological Activity Journal (Latest sitting + Recent plays) */}
+      {home.recent.length > 0 && (
+        <section className="today-activity-card" aria-label="Recent activity">
+          <div className="section-head" style={{ marginBottom: 8 }}>
+            <h2>Recent activity</h2>
+            {growth.latest_sitting && growth.latest_sitting.runs.length >= 2 && (
+              <button
+                type="button"
+                className="btn ghost small"
+                style={{ color: "var(--violet)" }}
+                onClick={() => nav.go("progress", undefined, "sitting")}
+              >
+                Latest sitting ({growth.latest_sitting.runs.length} plays) · {growth.latest_sitting.headline}
+              </button>
+            )}
+            <span className="grow" />
+            <button type="button" className="btn ghost small" onClick={() => nav.go("library")}>
+              All {home.total_plays.toLocaleString()} plays <IArrow />
+            </button>
+          </div>
+
+          <div className="stack" style={{ gap: 2 }}>
+            {home.recent.slice(0, 5).map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="journal-row"
+                onClick={() => nav.go("session", p.id, "review")}
+              >
+                <Cover play={p} size={36} />
+                <div style={{ minWidth: 0 }}>
+                  <div className="journal-row-title">{p.title}</div>
+                  <div className="journal-row-sub">
+                    {p.key_count ? <span className="kind-tag mono">{p.key_count}K</span> : null} {p.difficulty_name}
+                    {p.rate !== 1 ? ` · ${p.rate}×` : ""}
+                    {p.spread != null ? ` · ${p.spread.toFixed(1)} ms MAD` : ""}
+                    {" · "}
+                    {fmtDateTime(p.played_at)}
+                  </div>
+                </div>
+                <span className="mono xs faint" style={{ minWidth: 68, textAlign: "right" }}>
+                  {p.bias != null ? fmtMs(p.bias) : "—"}
+                </span>
+                <span className="mono" style={{ fontWeight: 550, minWidth: 62, textAlign: "right" }}>
+                  {p.accuracy.toFixed(2)}%
+                </span>
+                <Grade g={p.grade} />
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Quiet Remaining Setup Strip (only shown while steps remain) */}
       {pendingSteps.length > 0 && (
-        <section className="open-section">
+        <section className="open-section" style={{ marginTop: 18 }}>
           <div className="row wrap" style={{ gap: 10, justifyContent: "space-between" }}>
             <div>
-              <strong style={{ fontSize: 13.5, fontWeight: 550 }}>Setup remaining ({pendingSteps.length})</strong>
-              <span className="faint small" style={{ marginLeft: 8 }}>Next: {pendingSteps[0].label}</span>
+              <strong style={{ fontSize: 13, fontWeight: 550 }}>Finish setup ({pendingSteps.length} left)</strong>
+              <span className="faint xs" style={{ marginLeft: 8 }}>Next: {pendingSteps[0].label}</span>
             </div>
             <div className="row wrap" style={{ gap: 6 }}>
               {onboardingSteps.map((s) => (
@@ -244,107 +373,6 @@ export function Home() {
           </div>
         </section>
       )}
-
-      {/* Linked Sitting Summary Row (single owner lives in Progress › Latest sitting) */}
-      {growth.latest_sitting && growth.latest_sitting.runs.length >= 2 && (
-        <section className="open-section">
-          <div className="row wrap" style={{ justifyContent: "space-between", gap: 12 }}>
-            <div>
-              <div className="faint xs">Latest sitting · {growth.latest_sitting.runs.length} plays</div>
-              <div style={{ fontSize: 15, fontWeight: 550, marginTop: 2 }}>{growth.latest_sitting.headline}</div>
-              {growth.latest_sitting.fatigue_nudge && (
-                <div className="muted xs" style={{ marginTop: 3 }}>{growth.latest_sitting.fatigue_nudge}</div>
-              )}
-            </div>
-            <button type="button" className="btn small" onClick={() => nav.go("progress", undefined, "sitting")}>
-              Open sitting breakdown <IArrow />
-            </button>
-          </div>
-        </section>
-      )}
-
-      {/* Split: Recent Plays + Quick Sub-Area Directory */}
-      <div className="home-split open-section">
-        <section>
-          <div className="section-head">
-            <h2>Recent plays</h2>
-            <span className="grow" />
-            <button type="button" className="btn ghost small" onClick={() => nav.go("library")}>
-              All {home.total_plays} plays <IArrow />
-            </button>
-          </div>
-          {home.recent.length === 0 ? (
-            <p className="faint small">Imported replays will appear here.</p>
-          ) : (
-            <div className="clean-list">
-              {home.recent.slice(0, 5).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className="play-row btn ghost"
-                  style={{ width: "100%", color: "inherit", justifyContent: "flex-start", textAlign: "left" }}
-                  onClick={() => nav.go("session", p.id, "review")}
-                >
-                  <Cover play={p} size={36} />
-                  <span style={{ minWidth: 0, flex: 1 }}>
-                    <span className="t" style={{ display: "block" }}>{p.title}</span>
-                    <span className="s" style={{ display: "block" }}>
-                      {p.key_count ?? "?"}K {p.difficulty_name}
-                      {p.rate !== 1 ? ` · ${p.rate}×` : ""}
-                      {p.spread != null ? ` · ${p.spread.toFixed(1)} ms MAD` : ""}
-                    </span>
-                  </span>
-                  <span className="r mono xs muted" style={{ minWidth: 74 }}>
-                    {p.bias != null ? `${p.bias >= 0 ? "+" : "−"}${Math.abs(p.bias).toFixed(0)} ms` : "—"}
-                  </span>
-                  <span className="acc">{p.accuracy.toFixed(2)}%</span>
-                  <Grade g={p.grade} />
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section>
-          <div className="section-head">
-            <h2>Explore workspaces</h2>
-          </div>
-          <div className="explore-grid">
-            <button type="button" className="explore-row" onClick={() => nav.go("training", undefined, "today")}>
-              <ITraining />
-              <div>
-                <strong>Today's practice</strong>
-                <span>{home.active_exercises.length > 0 ? `${home.active_exercises.length} active drill` : "Adaptive session & playlists"}</span>
-              </div>
-              <IArrow className="explore-arrow" />
-            </button>
-            <button type="button" className="explore-row" onClick={() => nav.go("progress", undefined, "skills")}>
-              <IProgress />
-              <div>
-                <strong>Skill profile</strong>
-                <span>8-skillset frontier, stamina &amp; spread curves</span>
-              </div>
-              <IArrow className="explore-arrow" />
-            </button>
-            <button type="button" className="explore-row" onClick={() => nav.go("calibration", undefined, "offset")}>
-              <ITarget />
-              <div>
-                <strong>Calibration Lab</strong>
-                <span>{home.calibration_tasks[0]?.title ?? "Offset coach, tap tests & loopback"}</span>
-              </div>
-              <IArrow className="explore-arrow" />
-            </button>
-            <button type="button" className="explore-row" onClick={() => nav.go("progress", undefined, "validation")}>
-              <IAnalysis />
-              <div>
-                <strong>Model validation</strong>
-                <span>Out-of-sample forecast calibration audit</span>
-              </div>
-              <IArrow className="explore-arrow" />
-            </button>
-          </div>
-        </section>
-      </div>
     </div>
   );
 }

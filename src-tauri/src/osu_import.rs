@@ -12,7 +12,7 @@ use crate::import::{
 };
 use rhythm_core::analysis::{analyse_with_inputs, attach_context};
 use rhythm_core::model::{Chart, ValidationStatus, ANALYSIS_VERSION};
-use rhythm_core::osu::{self, mods, sim, OsuBeatmapMeta, OsuReplay, MAX_OSR_BYTES, MAX_OSU_BYTES, OSU_PARSER_VERSION};
+use rhythm_core::osu::{self, sim, OsuBeatmapMeta, OsuReplay, MAX_OSR_BYTES, MAX_OSU_BYTES};
 use rhythm_core::patterns::classify;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -21,6 +21,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const GAME: &str = "osu_mania";
+const OSU_PARSER_VERSION: &str = "osu-parser/2";
+
 /// Hard cap on files examined in one lazer store walk.
 const MAX_STORE_FILES: usize = 400_000;
 
@@ -93,43 +95,72 @@ fn read_head(path: &Path, n: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, ext: Option<&str>) {
-    if depth == 0 || out.len() >= MAX_STORE_FILES {
-        return;
+/// Returns true if there were more matching files than the scan budget.
+fn walk_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, ext: Option<&str>) -> bool {
+    if depth == 0 {
+        return false;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         let p = entry.path();
         if ft.is_dir() {
-            walk_files(&p, depth - 1, out, ext);
+            if walk_files(&p, depth - 1, out, ext) {
+                return true;
+            }
         } else if ft.is_file() && ext.is_none_or(|x| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(x))) {
+            if out.len() == MAX_STORE_FILES {
+                return true;
+            }
             out.push(p);
-            if out.len() >= MAX_STORE_FILES {
-                return;
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+struct DiscoveredFiles {
+    beatmaps: Vec<PathBuf>,
+    replays: Vec<PathBuf>,
+    beatmaps_truncated: bool,
+}
+
+fn discover(dirs: &OsuDirs, include_replays: bool) -> DiscoveredFiles {
+    let mut files = DiscoveredFiles::default();
+    if let Some(stable) = &dirs.stable {
+        files.beatmaps_truncated = walk_files(&stable.join("Songs"), 3, &mut files.beatmaps, Some("osu"));
+        if include_replays {
+            walk_files(&stable.join("Data").join("r"), 1, &mut files.replays, Some("osr"));
+            walk_files(&stable.join("Replays"), 1, &mut files.replays, Some("osr"));
+        }
+    }
+    if let Some(lazer) = &dirs.lazer {
+        if include_replays {
+            walk_files(&lazer.join("exports"), 2, &mut files.replays, Some("osr"));
+        }
+    }
+    files.replays.retain(|p| read_head(p, 8).is_some_and(|h| osu::looks_like_mania_replay(&h)));
+    if let Some(lazer) = &dirs.lazer {
+        let mut store = Vec::new();
+        files.beatmaps_truncated |= walk_files(&lazer.join("files"), 3, &mut store, None);
+        for path in store {
+            let Some(head) = read_head(&path, 20) else { continue };
+            if osu::looks_like_osu(&head) {
+                files.beatmaps.push(path);
+            } else if include_replays && osu::looks_like_mania_replay(&head) {
+                files.replays.push(path);
             }
         }
     }
+    files
 }
 
-/// Candidate beatmap files: stable `Songs/**/*.osu` plus every lazer store file that starts
-/// with the `.osu` header.
-fn beatmap_files(dirs: &OsuDirs) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(stable) = &dirs.stable {
-        walk_files(&stable.join("Songs"), 3, &mut out, Some("osu"));
-    }
-    if let Some(lazer) = &dirs.lazer {
-        let mut store = Vec::new();
-        walk_files(&lazer.join("files"), 3, &mut store, None);
-        out.extend(store.into_iter().filter(|p| read_head(p, 20).is_some_and(|h| osu::looks_like_osu(&h))));
-    }
-    out
-}
-
-/// MD5 -> beatmap path, cached in `chart_index` by (path, mtime, size).
+/// MD5 -> beatmap path, cached in chart_index by (path, mtime, size).
 pub fn index_beatmaps(conn: &Connection, dirs: &OsuDirs) -> HashMap<String, PathBuf> {
-    let files = beatmap_files(dirs);
+    index_beatmap_files(conn, discover(dirs, false).beatmaps)
+}
+
+fn index_beatmap_files(conn: &Connection, files: Vec<PathBuf>) -> HashMap<String, PathBuf> {
     let mut cached: HashMap<String, (String, i64, i64)> = HashMap::new();
     if let Ok(mut st) = conn.prepare("SELECT path, hash, mtime, size FROM chart_index")
         && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))
@@ -173,21 +204,10 @@ pub fn index_beatmaps(conn: &Connection, dirs: &OsuDirs) -> HashMap<String, Path
     out
 }
 
-/// osu!mania replays: stable `Data/r` + `Replays`, lazer `exports/` and the hashed store.
-pub fn find_replays(dirs: &OsuDirs) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(stable) = &dirs.stable {
-        walk_files(&stable.join("Data").join("r"), 1, &mut out, Some("osr"));
-        walk_files(&stable.join("Replays"), 1, &mut out, Some("osr"));
-    }
-    if let Some(lazer) = &dirs.lazer {
-        walk_files(&lazer.join("exports"), 2, &mut out, Some("osr"));
-        let mut store = Vec::new();
-        walk_files(&lazer.join("files"), 3, &mut store, None);
-        out.extend(store.into_iter().filter(|p| read_head(p, 8).is_some_and(|h| osu::looks_like_mania_replay(&h))));
-    }
-    out.retain(|p| read_head(p, 8).is_some_and(|h| osu::looks_like_mania_replay(&h)));
-    out
+fn parse_osu_replay(bytes: &[u8]) -> rhythm_core::error::Result<OsuReplay> {
+    osu::parse_replay(bytes, |json| {
+        serde_json::from_slice(json).map_err(|e| rhythm_core::error::Error::Format(format!("invalid lazer score data: {e}")))
+    })
 }
 
 /// Load (or import) the osu!mania beatmap with this MD5.
@@ -264,38 +284,19 @@ pub fn derive(chart: &Chart, meta: &OsuBeatmapMeta, replay: &OsuReplay) -> Resul
 }
 
 fn recorded_json(r: &OsuReplay, chart: Option<&Chart>) -> String {
-    let rules = chart.map(|c| sim::detect_rules(c, r)).unwrap_or(if r.is_lazer() { sim::JudgeRules::Lazer } else { sim::JudgeRules::Stable });
+    let rules = sim::detect_rules(chart, r);
     let counts = r.recorded_counts();
     serde_json::json!({
         "game_version": r.version, "score": r.score, "accuracy": sim::accuracy(&counts, rules), "max_combo": r.max_combo,
         "counts": [counts.marv, counts.perf, counts.great, counts.good, counts.okay, counts.miss], "mods": r.mods, "perfect": r.perfect, "frames": r.frames.len(),
         "malformed_frames": r.malformed_frames, "client": if r.is_lazer() { "lazer" } else { "stable" },
+        "lazer_score": r.lazer_score,
     })
     .to_string()
 }
 
 pub fn import_replay(store: &Store, cache: &mut ChartCache, path: &Path, index: &HashMap<String, PathBuf>, report: &mut ImportReport) {
     report.scanned += 1;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > MAX_OSR_BYTES as u64 {
-            return report.errors.push(format!("{}: replay larger than 32 MiB", path.display()));
-        }
-        let seen = store
-            .conn
-            .query_row(
-                "SELECT 1 FROM source_files sf JOIN plays p ON p.source_file_id = sf.id WHERE sf.kind='osu_replay' AND sf.original_path=?1 AND sf.size=?2 LIMIT 1",
-                params![path.to_string_lossy().as_ref(), meta.len() as i64],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some();
-        if seen {
-            report.duplicates += 1;
-            return;
-        }
-    }
     let bytes = match read_quaver_file(path, MAX_OSR_BYTES) {
         Ok(b) => b,
         Err(e) => return report.errors.push(format!("{}: {e}", path.display())),
@@ -312,7 +313,7 @@ pub fn import_replay(store: &Store, cache: &mut ChartCache, path: &Path, index: 
         report.duplicates += 1;
         return;
     }
-    let replay = match osu::parse_replay(&bytes) {
+    let replay = match parse_osu_replay(&bytes) {
         Ok(r) if r.mode == osu::MODE_MANIA => r,
         Ok(r) => {
             report.unsupported += 1;
@@ -349,7 +350,7 @@ pub fn import_replay(store: &Store, cache: &mut ChartCache, path: &Path, index: 
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'chart_missing',?12,?13,?14,?15)",
         params![
             GAME, src, replay.replay_md5, replay.beatmap_md5.to_ascii_lowercase(), chart.as_ref().map(|c| c.0), replay.player_name, replay.played_at_ms,
-            replay.mods as i64, mods::mod_names(replay.mods).join(" "), replay.rate(), recorded_json(&replay, chart.as_ref().map(|c| &c.1)),
+            replay.mods as i64, replay.mod_names().join(" "), replay.rate(), recorded_json(&replay, chart.as_ref().map(|c| &c.1)),
             device_at(&store.conn, replay.played_at_ms), replay.estimate_frame_step_ms(), OSU_PARSER_VERSION, now_ms()
         ],
     );
@@ -369,22 +370,25 @@ pub fn import_replay(store: &Store, cache: &mut ChartCache, path: &Path, index: 
     apply_derived(store, play_id, derive(&chart, &meta, &replay), report, path);
 }
 
-fn apply_derived(store: &Store, play_id: i64, d: Result<Derived, String>, report: &mut ImportReport, label: &Path) {
+fn apply_derived(store: &Store, play_id: i64, d: Result<Derived, String>, report: &mut ImportReport, label: &Path) -> bool {
     match d {
         Ok(d) => {
+            if let Err(e) = save_derived(&store.conn, play_id, &d) {
+                report.errors.push(format!("{}: {e}", label.display()));
+                return false;
+            }
             match d.status {
                 ValidationStatus::Verified => report.verified += 1,
                 ValidationStatus::Approximate => report.approximate += 1,
                 ValidationStatus::Mismatch => report.mismatch += 1,
                 ValidationStatus::Unsupported => report.unsupported += 1,
             }
-            if let Err(e) = save_derived(&store.conn, play_id, &d) {
-                report.errors.push(format!("{}: {e}", label.display()));
-            }
+            true
         }
         Err(e) => {
             let _ = store.conn.execute("UPDATE plays SET status='error', status_detail=?2 WHERE id=?1", params![play_id, e]);
             report.errors.push(format!("{}: {e}", label.display()));
+            false
         }
     }
 }
@@ -393,21 +397,21 @@ fn apply_derived(store: &Store, play_id: i64, d: Result<Derived, String>, report
 pub fn recompute(store: &Store, only_missing_or_stale: bool, index: &HashMap<String, PathBuf>) -> ImportReport {
     let mut report = ImportReport::default();
     let mut cache = ChartCache::default();
-    let rows: Vec<(i64, i64, String, Option<String>)> = {
+    let rows: Vec<(i64, i64, String, String, Option<String>)> = {
         let Ok(mut st) = store.conn.prepare(
-            "SELECT p.id, p.source_file_id, p.chart_hash, d.analysis_version FROM plays p LEFT JOIN play_derived d ON d.play_id = p.id WHERE p.game = ?1",
+            "SELECT p.id, p.source_file_id, p.chart_hash, p.parser_version, d.analysis_version FROM plays p LEFT JOIN play_derived d ON d.play_id = p.id WHERE p.game = ?1",
         ) else {
             return report;
         };
-        st.query_map([GAME], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        st.query_map([GAME], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     };
     let tx = store.conn.unchecked_transaction().ok();
-    for (id, src, hash, ver) in rows {
-        if only_missing_or_stale && ver.as_deref() == Some(ANALYSIS_VERSION) {
+    for (id, src, hash, parser, ver) in rows {
+        if only_missing_or_stale && parser == OSU_PARSER_VERSION && ver.as_deref() == Some(ANALYSIS_VERSION) {
             continue;
         }
         report.scanned += 1;
-        let replay = match read_source_result(store, src).and_then(|b| osu::parse_replay(&b).map_err(|e| e.to_string())) {
+        let replay = match read_source_result(store, src).and_then(|b| parse_osu_replay(&b).map_err(|e| e.to_string())) {
             Ok(r) => r,
             Err(e) => {
                 report.errors.push(format!("play {id}: {e}"));
@@ -416,9 +420,17 @@ pub fn recompute(store: &Store, only_missing_or_stale: bool, index: &HashMap<Str
         };
         match ensure_chart(store, &mut cache, &hash, index) {
             Ok(Some((cid, chart, meta))) => {
-                let _ = store.conn.execute("UPDATE plays SET chart_id=?2 WHERE id=?1", params![id, cid]);
-                report.imported += 1;
-                apply_derived(store, id, derive(&chart, &meta, &replay), &mut report, Path::new(&format!("play {id}")));
+                let label = format!("play {id}");
+                if apply_derived(store, id, derive(&chart, &meta, &replay), &mut report, Path::new(&label))
+                    && let Err(e) = store.conn.execute(
+                        "UPDATE plays SET chart_id=?2, parser_version=?3, mods=?4, mod_names=?5,
+                         rate=?6, recorded_json=?7 WHERE id=?1",
+                        params![id, cid, OSU_PARSER_VERSION, replay.mods, replay.mod_names().join(" "),
+                            replay.rate(), recorded_json(&replay, Some(&chart))],
+                    )
+                {
+                    report.errors.push(format!("{label}: {e}"));
+                }
             }
             Ok(None) => report.chart_missing += 1,
             Err(e) => report.errors.push(format!("play {id}: {e}")),
@@ -432,19 +444,19 @@ pub fn recompute(store: &Store, only_missing_or_stale: bool, index: &HashMap<Str
 
 /// Full osu! sync: index beatmaps, import new replays, then retry plays waiting for a beatmap.
 pub fn sync(store: &Store, dirs: &OsuDirs) -> ImportReport {
-    let index = index_beatmaps(&store.conn, dirs);
+    let files = discover(dirs, true);
+    let index = index_beatmap_files(&store.conn, files.beatmaps);
     let mut report = ImportReport::default();
     let mut cache = ChartCache::default();
-    let replays = find_replays(dirs);
     if let Ok(tx) = store.conn.unchecked_transaction() {
-        for path in &replays {
+        for path in &files.replays {
             import_replay(store, &mut cache, path, &index, &mut report);
         }
         let _ = tx.commit();
     }
     let retry = recompute(store, true, &index);
     report.errors.extend(retry.errors);
-    if let Err(e) = sync_catalog(&store.conn, &index) {
+    if let Err(e) = update_catalog(&store.conn, &index, !files.beatmaps_truncated) {
         report.errors.push(format!("osu! beatmap catalogue: {e}"));
     }
     report
@@ -469,7 +481,14 @@ fn cached_index(conn: &Connection) -> HashMap<String, PathBuf> {
 
 /// Live update from the folder watcher: import only the files that changed. New beatmaps are
 /// hashed and catalogued first, so a replay saved together with a new map resolves at once.
-pub fn import_changed(store: &Store, paths: &[PathBuf]) -> ImportReport {
+pub fn import_changed(store: &Store, pending: &crate::watcher::OsuPending) -> ImportReport {
+    match pending {
+        crate::watcher::OsuPending::Paths(paths) => import_paths(store, paths),
+        crate::watcher::OsuPending::FullSync => sync(store, &osu_dirs(&store.conn)),
+    }
+}
+
+fn import_paths(store: &Store, paths: &[PathBuf]) -> ImportReport {
     let mut report = ImportReport::default();
     let mut new_maps: HashMap<String, PathBuf> = HashMap::new();
     let mut replays = Vec::new();
@@ -552,12 +571,6 @@ fn head_is_mania(path: &Path) -> bool {
     })
 }
 
-/// Index installed osu!mania beatmaps (4K/7K) into `chart_catalog` so Training can recommend
-/// maps you have not played yet. Rows for beatmaps that disappeared are removed.
-pub fn sync_catalog(conn: &Connection, index: &HashMap<String, PathBuf>) -> Result<usize, String> {
-    update_catalog(conn, index, true)
-}
-
 /// `prune: false` only adds/refreshes the given beatmaps (used for live, single-file updates).
 fn update_catalog(conn: &Connection, index: &HashMap<String, PathBuf>, prune: bool) -> Result<usize, String> {
     use rhythm_core::chart_profile::{extract_chart_profile, CHART_PROFILE_VERSION};
@@ -587,9 +600,6 @@ fn update_catalog(conn: &Connection, index: &HashMap<String, PathBuf>, prune: bo
         }
         let Ok(bytes) = read_quaver_file(path, MAX_OSU_BYTES) else { continue };
         let Ok((chart, _)) = osu::parse_beatmap(&bytes) else { continue };
-        if chart.key_count != 4 && chart.key_count != 7 {
-            continue;
-        }
         let profile = extract_chart_profile(&chart, None);
         let Ok(profile_json) = serde_json::to_string(&profile) else { continue };
         let bg = chart
@@ -655,7 +665,7 @@ mod tests {
             let mut st = store.conn.prepare("SELECT key_count, COUNT(*) FROM chart_catalog WHERE game='osu_mania' GROUP BY key_count").unwrap();
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect()
         };
-        println!("dirs={dirs:?} replays_found={} report={report:?} catalog={catalog:?} took={:?}", find_replays(&dirs).len(), t.elapsed());
+        println!("dirs={dirs:?} replays_found={} report={report:?} catalog={catalog:?} took={:?}", discover(&dirs, true).replays.len(), t.elapsed());
         let t2 = std::time::Instant::now();
         let again = sync(&store, &dirs);
         println!("second sync took={:?} errors={}", t2.elapsed(), again.errors.len());
@@ -672,11 +682,12 @@ mod tests {
         std::fs::create_dir_all(&song).unwrap();
         std::fs::create_dir_all(stable.join("Data").join("r")).unwrap();
         std::fs::write(stable.join("osu!.db"), b"x").unwrap();
-        let map = sample_osu(4, 8.0, &[(1, 1000, None), (2, 1500, None), (3, 2000, None), (4, 2500, None)]);
+        // A native 5K map exercises both replay import and catalog indexing outside 4K/7K.
+        let map = sample_osu(5, 8.0, &[(1, 1000, None), (2, 1500, None), (3, 2000, None), (5, 2500, None)]);
         std::fs::write(song.join("map.osu"), &map).unwrap();
         let md5 = rhythm_core::quaver::md5_hex(map.as_bytes());
         let mut frames = Vec::new();
-        for (lane, t) in [(1u32, 1000), (2, 1500), (3, 2000), (4, 2500)] {
+        for (lane, t) in [(1u32, 1000), (2, 1500), (3, 2000), (5, 2500)] {
             frames.push(OsuFrame { time: t, keys: 1 << (lane - 1) });
             frames.push(OsuFrame { time: t + 50, keys: 0 });
         }
@@ -698,11 +709,13 @@ mod tests {
             mods: 0,
             played_at_ms: 1_764_200_000_000,
             online_score_id: 0,
-            lazer_rate: None,
+            lazer_score: None,
             frames,
             malformed_frames: 0,
         };
-        std::fs::write(stable.join("Data").join("r").join("play.osr"), encode_fixture(&replay)).unwrap();
+        let replay_path = stable.join("Data").join("r").join("play.osr");
+        let bytes = encode_fixture(&replay);
+        std::fs::write(&replay_path, &bytes).unwrap();
 
         let store = Store::new(crate::db::open(&tmp.join("rhythmsync.db")).unwrap(), tmp.clone());
         let dirs = OsuDirs { lazer: None, stable: Some(stable.clone()) };
@@ -715,18 +728,28 @@ mod tests {
             .unwrap();
         assert_eq!((game.as_str(), status.as_str()), (GAME, "verified"));
         assert!((acc - 100.0).abs() < 1e-9);
-        let catalog: i64 = store.conn.query_row("SELECT COUNT(*) FROM chart_catalog WHERE game = 'osu_mania'", [], |r| r.get(0)).unwrap();
-        assert_eq!(catalog, 1);
+        let catalog_keys: i64 = store.conn.query_row("SELECT key_count FROM chart_catalog WHERE game = 'osu_mania'", [], |r| r.get(0)).unwrap();
+        assert_eq!(catalog_keys, 5);
 
         // Re-sync is a no-op; a Quaver catalogue sync must not delete osu! rows.
         let again = sync(&store, &dirs);
         assert_eq!((again.imported, again.duplicates), (0, 1));
 
-        // Live path: the watcher hands over just the new file (no folder walk).
+        // A parser-version change alone triggers reconstruction without importing another play.
+        store.conn.execute("UPDATE plays SET parser_version='osu-parser/1' WHERE game=?1", [GAME]).unwrap();
+        let retry = recompute(&store, true, &HashMap::new());
+        assert!(retry.errors.is_empty(), "{:?}", retry.errors);
+        assert_eq!((retry.scanned, retry.imported, retry.verified), (1, 0, 1));
+        let parser: String = store.conn.query_row("SELECT parser_version FROM plays WHERE game=?1", [GAME], |r| r.get(0)).unwrap();
+        assert_eq!(parser, OSU_PARSER_VERSION);
+        assert_eq!(recompute(&store, true, &HashMap::new()).scanned, 0);
+
+        // A same-sized replacement at the original path still imports on a live update.
         let later = OsuReplay { played_at_ms: replay.played_at_ms + 60_000, replay_md5: "00112233445566778899aabbccddeeff".into(), ..replay.clone() };
-        let new_file = stable.join("Data").join("r").join("play2.osr");
-        std::fs::write(&new_file, encode_fixture(&later)).unwrap();
-        let live = import_changed(&store, &[new_file, song.join("map.osu")]);
+        let replacement = encode_fixture(&later);
+        assert_eq!(bytes.len(), replacement.len());
+        std::fs::write(&replay_path, replacement).unwrap();
+        let live = import_paths(&store, &[replay_path, song.join("map.osu")]);
         assert!(live.errors.is_empty(), "{:?}", live.errors);
         assert_eq!((live.imported, live.verified), (1, 1));
         let _ = std::fs::remove_dir_all(&tmp);

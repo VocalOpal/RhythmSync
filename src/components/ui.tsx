@@ -1,7 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { JUDGEMENTS, JUDGEMENT_LABEL, type EvidenceLevel, type Insight, type InsightCategory, type Interval, type PlaySummary, type Verdict } from "../lib/api";
-import { fmtCi, fmtMs, hueOf, STATUS_HELP, STATUS_LABEL } from "../lib/format";
+import { JUDGEMENTS, type EvidenceLevel, type GameId, type Insight, type InsightCategory, type Interval, type PlaySummary, type Verdict } from "../lib/api";
+import { fmtCi, fmtMs, hueOf, judgementLabel, STATUS_HELP, STATUS_LABEL } from "../lib/format";
 import {
   DEFAULT_VIEW,
   PAGE_LABELS,
@@ -12,6 +12,7 @@ import {
   type Page,
   type PageViews,
   type ProgressView,
+  type ResearchView,
   type SessionTab,
   type SettingsView,
   type SubViewDef,
@@ -30,6 +31,7 @@ export {
   type Page,
   type PageViews,
   type ProgressView,
+  type ResearchView,
   type SessionTab,
   type SettingsView,
   type SubViewDef,
@@ -64,10 +66,13 @@ export interface Nav {
   page: Page;
   playId: number | null;
   views: PageViews;
+  devicesView: DevicesView;
+  setDevicesView: (v: DevicesView) => void;
   sessionTab: SessionTab;
   setSessionTab: (tab: SessionTab) => void;
   setView: <P extends Page>(p: P, view: PageViews[P]) => void;
   go: (p: Page, playId?: number, view?: AnyView) => void;
+  goGames: (sub?: DevicesView) => void;
   openCommandPalette: () => void;
   libraryState: LibraryViewState;
   setLibraryState: (updater: LibraryViewState | ((prev: LibraryViewState) => LibraryViewState)) => void;
@@ -255,14 +260,14 @@ export function SignedTimingGauge({
 const J_VAR = ["var(--j-marv)", "var(--j-perf)", "var(--j-great)", "var(--j-good)", "var(--j-okay)", "var(--j-miss)"];
 
 /** Proportional judgement ratio bar with full labelled counts underneath. */
-export function JudgementBar({ counts, compact = false }: { counts: number[]; compact?: boolean }) {
+export function JudgementBar({ counts, compact = false, game }: { counts: number[]; compact?: boolean; game?: GameId | null }) {
   const total = counts.reduce((acc, n) => acc + (Number.isFinite(n) ? n : 0), 0);
   if (total === 0) {
     return <div className="faint xs">No judgements recorded</div>;
   }
   return (
     <div className={`jbar-block ${compact ? "compact" : ""}`}>
-      <div className="jbar" role="img" aria-label={JUDGEMENTS.map((j, i) => `${JUDGEMENT_LABEL[j]} ${counts[i] ?? 0}`).join(", ")}>
+      <div className="jbar" role="img" aria-label={JUDGEMENTS.map((j, i) => `${judgementLabel(j, game)} ${counts[i] ?? 0}`).join(", ")}>
         {JUDGEMENTS.map((j, i) => {
           const n = counts[i] ?? 0;
           if (n <= 0) return null;
@@ -270,7 +275,7 @@ export function JudgementBar({ counts, compact = false }: { counts: number[]; co
             <i
               key={j}
               style={{ width: `${(n / total) * 100}%`, background: J_VAR[i] }}
-              title={`${JUDGEMENT_LABEL[j]}: ${n.toLocaleString()} (${((n / total) * 100).toFixed(1)}%)`}
+              title={`${judgementLabel(j, game)}: ${n.toLocaleString()} (${((n / total) * 100).toFixed(1)}%)`}
             />
           );
         })}
@@ -279,9 +284,9 @@ export function JudgementBar({ counts, compact = false }: { counts: number[]; co
         {JUDGEMENTS.map((j, i) => {
           const n = counts[i] ?? 0;
           return (
-            <span key={j} className="jbar-item" title={`${JUDGEMENT_LABEL[j]}: ${n.toLocaleString()}`}>
+            <span key={j} className="jbar-item" title={`${judgementLabel(j, game)}: ${n.toLocaleString()}`}>
               <i style={{ background: J_VAR[i] }} aria-hidden="true" />
-              <span className="jbar-name">{compact ? JUDGEMENT_LABEL[j].slice(0, 4) : JUDGEMENT_LABEL[j]}</span>
+              <span className="jbar-name">{compact ? judgementLabel(j, game).slice(0, 4) : judgementLabel(j, game)}</span>
               <b className="mono">{n.toLocaleString()}</b>
             </span>
           );
@@ -459,16 +464,6 @@ export function CiTrack({ ci, span, badWhen = "positive" }: { ci: Interval | nul
   );
 }
 
-export function Stat({ v, l, ci, big }: { v: ReactNode; l: ReactNode; ci?: string; big?: boolean }) {
-  return (
-    <div className="stat">
-      <div className={`v ${big ? "big" : ""}`}>{v}</div>
-      <div className="l">{l}</div>
-      {ci && <div className="ci">{ci}</div>}
-    </div>
-  );
-}
-
 export function Empty({ title, children, icon, compact = false }: { title: string; children?: ReactNode; icon?: ReactNode; compact?: boolean }) {
   if (compact) {
     return (
@@ -500,4 +495,125 @@ export function Loading() {
 
 export function ErrorNote({ error }: { error: string }) {
   return <div className="callout warn" role="alert">{error}</div>;
+}
+
+/** Level 3 ("Investigate") progressive-disclosure drawer for analytical depth on demand. */
+export function DisclosureLayer({
+  title,
+  meta,
+  defaultOpen = false,
+  children,
+}: {
+  title: string;
+  meta?: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details className="investigate-layer" open={defaultOpen}>
+      <summary className="investigate-trigger">
+        <span className="investigate-chevron" aria-hidden="true">▸</span>
+        <span className="investigate-title">{title}</span>
+        {meta && <span className="investigate-meta">{meta}</span>}
+      </summary>
+      <div className="investigate-body">{children}</div>
+    </details>
+  );
+}
+
+/**
+ * Data-derived rhythm-game visual motif: plots actual timing bias from recent measurable plays
+ * along a zero-centred timing lane (negative = early, positive = late). Renders nothing without data.
+ */
+export function TimingCadenceStrip({
+  plays,
+  spanMs = 45,
+  onSelectPlay,
+}: {
+  plays: readonly Pick<PlaySummary, "id" | "title" | "bias" | "accuracy">[];
+  spanMs?: number;
+  onSelectPlay?: (id: number) => void;
+}) {
+  const measurable = plays.filter((p) => p.bias != null && Number.isFinite(p.bias)).slice(0, 12);
+  if (measurable.length === 0) return null;
+  const safeSpan = Math.max(15, spanMs);
+  const clampPct = (ms: number) => 50 + (Math.max(-safeSpan, Math.min(safeSpan, ms)) / safeSpan) * 44;
+
+  return (
+    <div className="cadence-strip" role="group" aria-label={`Recent timing bias across ${measurable.length} plays`}>
+      <div className="cadence-axis-labels">
+        <span className="mono">−{safeSpan} ms early</span>
+        <span className="mono">0 ms</span>
+        <span className="mono">+{safeSpan} ms late</span>
+      </div>
+      <div className="cadence-track">
+        <span className="cadence-zero" aria-hidden="true" />
+        {[...measurable].reverse().map((p, idx, arr) => {
+          const isLatest = idx === arr.length - 1;
+          const bias = p.bias!;
+          const abs = Math.abs(bias);
+          const tone = abs <= 6 ? "good" : abs <= 15 ? "accent" : "warn";
+          const pos = clampPct(bias);
+          return (
+            <button
+              key={p.id}
+              type="button"
+              className={`cadence-note ${tone} ${isLatest ? "latest" : ""}`}
+              style={{
+                left: `${pos}%`,
+                opacity: isLatest ? 1 : 0.36 + (idx / Math.max(1, arr.length - 1)) * 0.52,
+              }}
+              title={`${p.title}: ${fmtMs(bias)} · ${p.accuracy.toFixed(1)}%`}
+              aria-label={`${p.title}, timing ${fmtMs(bias)}`}
+              onClick={() => onSelectPlay?.(p.id)}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Data-derived 4K/7K receptor column motif: shows per-lane timing spread and accuracy as
+ * geometric vertical lanes with a receptor line. Click any lane to inspect in Replay Studio.
+ */
+export function LaneRhythmColumns({
+  lanes,
+  onSelectLane,
+}: {
+  lanes: readonly { lane: number; label: string; accuracy: number; mad: number; median: number; nMiss: number }[];
+  onSelectLane?: (lane: number) => void;
+}) {
+  if (lanes.length === 0) return null;
+  const maxMad = Math.max(20, ...lanes.map((l) => (Number.isFinite(l.mad) ? l.mad : 0)));
+
+  return (
+    <div className="lane-motif-grid" style={{ gridTemplateColumns: `repeat(${lanes.length}, minmax(0, 1fr))` }}>
+      {lanes.map((l) => {
+        const acc = Number.isFinite(l.accuracy) ? l.accuracy : 0;
+        const mad = Number.isFinite(l.mad) ? l.mad : 0;
+        const heightPct = Math.max(16, Math.min(100, (mad / maxMad) * 100));
+        const tight = mad <= 15;
+        const loose = mad >= 26 || l.nMiss >= 5;
+        const keyOnly = /\(([^)]+)\)/.exec(l.label)?.[1] ?? `L${l.lane}`;
+        return (
+          <button
+            key={l.lane}
+            type="button"
+            className={`lane-motif-col ${loose ? "warn" : tight ? "good" : ""}`}
+            title={`${l.label}: ${acc.toFixed(1)}% acc · ${mad.toFixed(1)} ms MAD · ${fmtMs(l.median)} · ${l.nMiss} miss — inspect in Replay Studio`}
+            onClick={() => onSelectLane?.(l.lane)}
+          >
+            <span className="lane-motif-acc mono">{acc.toFixed(1)}%</span>
+            <span className="lane-motif-shaft" aria-hidden="true">
+              <span className="lane-motif-bar" style={{ height: `${heightPct}%` }} />
+            </span>
+            <span className="lane-motif-receptor mono">{keyOnly}</span>
+            <span className="lane-motif-mad mono">{Number.isFinite(l.mad) ? `${l.mad.toFixed(0)}ms` : "—"}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }

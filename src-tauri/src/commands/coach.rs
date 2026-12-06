@@ -584,33 +584,30 @@ fn available_key_counts(conn: &rusqlite::Connection) -> (Vec<u8>, u8) {
     let mut counts: HashMap<u8, i64> = HashMap::new();
     if let Ok(mut st) = conn.prepare(concat!(
         r#"SELECT c.key_count, COUNT(*) FROM plays p JOIN charts c ON c.id = p.chart_id
-         WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND c.key_count IN (4, 7)
+         WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND c.key_count > 0
            AND p.game = "#, active_game_sql!(), r#"
-         GROUP BY c.key_count"#),
+         GROUP BY c.key_count ORDER BY c.key_count"#),
     ) {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u8, r.get::<_, i64>(1)?))) {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?))) {
             for (k, n) in rows.flatten() {
                 *counts.entry(k).or_insert(0) += n;
             }
         }
     }
-    if let Ok(mut st) = conn.prepare(concat!("SELECT DISTINCT key_count FROM chart_catalog WHERE key_count IN (4, 7) AND game = ", active_game_sql!())) {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
+    if let Ok(mut st) = conn.prepare(concat!("SELECT DISTINCT key_count FROM chart_catalog WHERE key_count > 0 AND game = ", active_game_sql!(), " ORDER BY key_count")) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, u8>(0)) {
             for k in rows.flatten() {
-                counts.entry(k as u8).or_insert(0);
+                counts.entry(k).or_insert(0);
             }
         }
     }
     let mut keys: Vec<u8> = counts.keys().copied().collect();
-    if keys.is_empty() {
-        return (vec![4], 4);
-    }
     keys.sort();
     let best = counts
         .iter()
         .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
         .map(|(&k, _)| k)
-        .unwrap_or(4);
+        .unwrap_or(0);
     (keys, best)
 }
 
@@ -950,18 +947,10 @@ fn detect_in_session_fatigue(
 }
 
 fn load_weakness_plays(s: &Store, key_count: u8) -> Vec<PlayRecord> {
-    let Ok(recs) = play_records(s) else { return Vec::new() };
-    // Filter records to matching key_count using chart metadata.
-    let allowed_charts: HashSet<i64> = s
-        .conn
-        .prepare(concat!("SELECT id FROM charts WHERE key_count=?1 AND game = ", active_game_sql!()))
-        .ok()
-        .map(|mut st| st.query_map([key_count as i64], |r| r.get(0)).ok().map(|i| i.flatten().collect()).unwrap_or_default())
-        .unwrap_or_default();
-    recs.into_iter().filter(|r| allowed_charts.contains(&r.chart_id)).collect()
+    play_records(&s.conn, Some(i64::from(key_count))).unwrap_or_default()
 }
 
-fn weakness_signals_from_plays(plays: &[PlayRecord]) -> Vec<WeaknessSignal> {
+fn weakness_signals_from_plays(plays: &[PlayRecord], key_count: u8) -> Vec<WeaknessSignal> {
     let mut signals: Vec<_> = training::detect_weaknesses(plays, 20).into_iter().filter_map(|w| {
         let mut parts = w.key.split(':');
         let (key, label, skill, pattern_key, lane) = match (parts.next()?, parts.next()?) {
@@ -974,10 +963,15 @@ fn weakness_signals_from_plays(plays: &[PlayRecord]) -> Vec<WeaknessSignal> {
             ("pattern", "jumpstream") => ("pattern:jumpstream".into(), "Jumpstreams".into(), Some(Skillset::Jumpstream), Some("jumpstream"), None),
             ("pattern", "handstream") => ("pattern:handstream".into(), "Handstreams".into(), Some(Skillset::Handstream), Some("handstream"), None),
             ("pattern", p) if p.contains("stream") => ("pattern:stream".into(), "Streams".into(), Some(Skillset::Stream), Some("stream"), None),
+            ("hand", "center") => ("hand:center".into(), "Center lane timing".into(), None, None, None),
             ("hand", hand @ ("left" | "right")) => (format!("hand:{hand}"), format!("{hand} hand timing"), None, None, None),
             ("lane", lane) => {
                 let lane = lane.parse::<u8>().ok()?;
-                (format!("lane:{lane}"), format!("lane {lane} timing"), None, None, Some(lane))
+                if key_count % 2 == 1 && lane == key_count / 2 + 1 {
+                    ("hand:center".into(), "Center lane timing".into(), None, None, None)
+                } else {
+                    (format!("lane:{lane}"), format!("lane {lane} timing"), None, None, Some(lane))
+                }
             }
             _ => return None,
         };
@@ -1236,7 +1230,7 @@ struct ComputedCoachPlan {
 
 fn load_coach_snapshot(s: &Store, req: &TrainingCoachRequest) -> R<CoachSnapshot> {
     let (available_key_counts, default_kc) = available_key_counts(&s.conn);
-    let key_count = req.key_count.filter(|&k| k == 4 || k == 7).unwrap_or(default_kc);
+    let key_count = req.key_count.filter(|k| available_key_counts.contains(k)).unwrap_or(default_kc);
     Ok(CoachSnapshot {
         key_count,
         available_key_counts,
@@ -1290,7 +1284,7 @@ fn compute_coach_plan(snapshot: CoachSnapshot, req: &TrainingCoachRequest, now: 
             chart
         })
         .collect();
-    let mut weaknesses = weakness_signals_from_plays(&weakness_plays);
+    let mut weaknesses = weakness_signals_from_plays(&weakness_plays, key_count);
     let experiments = experiments::evaluate_experiments(&exp_plays, &model, &candidates, now);
 
     // Closed-loop adaptation: suppress refuted hand-weakness hypotheses; promote confirmed ones.
@@ -1371,7 +1365,7 @@ pub(super) struct PlayComparisonSnapshot {
 }
 
 pub(super) fn load_play_comparison_snapshot(s: &Store, play_id: i64) -> Option<PlayComparisonSnapshot> {
-    let (key_count, game): (i64, String) = s
+    let (key_count, game): (u8, String) = s
         .conn
         .query_row(
             "SELECT c.key_count, p.game FROM plays p JOIN charts c ON c.id = p.chart_id
@@ -1380,8 +1374,7 @@ pub(super) fn load_play_comparison_snapshot(s: &Store, play_id: i64) -> Option<P
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()
-        .filter(|&(k, _)| k == 4 || k == 7)?;
-    let key_count = key_count as u8;
+        .filter(|&(k, _)| k > 0)?;
 
     let PlayObservations { obs, .. } = load_play_observations(s, key_count, Some(&game)).ok()?;
     let target_idx = obs.iter().position(|o| o.play_id == play_id)?;
@@ -1966,6 +1959,36 @@ mod tests {
             .chain([stamina_event(8_000, EventKind::Release, Judgement::Marv)])
             .collect();
         assert_eq!(compute_rolling_clean_nps(&events, 1.0)[0], (5, 1.6));
+    }
+
+    #[test]
+    fn coach_accepts_available_modes_and_defaults_to_the_most_played() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        db::migrate(&conn).unwrap();
+        assert_eq!(available_key_counts(&conn), (Vec::new(), 0));
+        conn.execute_batch(
+            "INSERT INTO chart_catalog(md5, game, key_count, title, artist, difficulty_name,
+                creator, qua_path, length_ms, bpm, profile_version, profile_json, file_mtime, indexed_at)
+             SELECT 'catalog-' || mode, 'quaver', mode, '', '', '', '', '', 0, 0, 'v1', '{}', 0, 0
+             FROM (SELECT 0 AS mode UNION ALL SELECT 1 UNION ALL SELECT 4 UNION ALL SELECT 5
+                   UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
+                   UNION ALL SELECT 10 UNION ALL SELECT 18);
+             INSERT INTO source_files(id, sha256, kind, original_path, stored_name, size, imported_at)
+             VALUES (1, 'source-nine', 'test', '', '', 0, 0), (2, 'replay-nine', 'test', '', '', 0, 0);
+             INSERT INTO charts(id, game, hash, title, artist, creator, difficulty_name, key_count,
+                 note_count, ln_count, length_ms, dominant_bpm, avg_nps, peak_nps, source_file_id, parser_version, is_practice)
+             VALUES (1, 'quaver', 'nine', '', '', '', '', 9, 0, 0, 0, 0, 0, 0, 1, 'v1', 0);
+             INSERT INTO plays(game, source_file_id, replay_hash, chart_hash, chart_id, player_name,
+                 played_at, mods, mod_names, rate, recorded_json, status, parser_version, imported_at)
+             VALUES ('quaver', 2, 'replay-nine', 'nine', 1, 'Player', 1, 0, '', 1, '{}', 'verified', 'v1', 1);"
+        ).unwrap();
+        let store = Store::new(conn, PathBuf::new());
+        assert_eq!(available_key_counts(&store.conn), (vec![1, 4, 5, 6, 7, 8, 9, 10, 18], 9));
+        for (requested, expected) in [(None, 9), (Some(0), 9), (Some(12), 9), (Some(5), 5),
+            (Some(6), 6), (Some(8), 8), (Some(10), 10), (Some(18), 18)] {
+            let req = TrainingCoachRequest { key_count: requested, ..Default::default() };
+            assert_eq!(load_coach_snapshot(&store, &req).unwrap().key_count, expected);
+        }
     }
 
     #[test]

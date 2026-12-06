@@ -125,7 +125,7 @@ export const Timeline = memo(function Timeline({ events, sections, rate, okayWin
     }
 
     g.fillStyle = "rgba(160,150,180,0.8)";
-    g.font = "11px JetBrains Mono Variable, monospace";
+    g.font = '11px "Geist Mono Variable", "Geist Mono", ui-monospace, monospace';
     g.textAlign = "right";
     for (const v of [-span / 2, 0, span / 2]) {
       g.beginPath();

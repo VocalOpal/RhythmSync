@@ -1,8 +1,7 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
-import { flushSync } from "react-dom";
 import { Sparkline } from "../charts/charts";
-import { ExperimentSetup, ExperimentsCard } from "../components/ExperimentsCard";
+import { ExperimentSetup } from "../components/ExperimentsCard";
 import { IArrow, ICheck, IClose, ILoop, IPlay, IProgress, ISync, ITarget } from "../components/Icons";
 import {
   CiTrack,
@@ -156,21 +155,24 @@ export function Training() {
   const [drillTab, setDrillTab] = useState<"active" | "suggested" | "history">("active");
   const playlistBanner = useRef<HTMLElement>(null);
 
-  const drillsLoad = useLoad(
-    () => Promise.all([api.getWeaknesses(), api.listExercises(), api.listQuaverClips()]),
-    [nav.version],
-  );
   const coachLoad = useLoad(
-    () =>
-      api
-        .getTrainingCoach({
-          key_count: keyCount,
-          push_bias: pushBias,
-          target_acc: targetAccOverride,
-          include_rate_push: true,
-          seed,
-        }),
+    async () => ({
+      requestedKeyCount: keyCount,
+      coach: await api.getTrainingCoach({
+        key_count: keyCount,
+        push_bias: pushBias,
+        target_acc: targetAccOverride,
+        include_rate_push: true,
+        seed,
+      }),
+    }),
     [nav.version, keyCount, pushBias, targetAccOverride, seed],
+  );
+  const coach = coachLoad.data?.requestedKeyCount === keyCount ? coachLoad.data?.coach ?? null : null;
+  const shownKeyCount = coach ? coach.key_count || undefined : keyCount;
+  const drillsLoad = useLoad(
+    () => Promise.all([api.getWeaknesses(shownKeyCount), api.listExercises(), api.listQuaverClips()]),
+    [nav.version, shownKeyCount],
   );
   const [busy, setBusy] = useState(false);
 
@@ -178,24 +180,16 @@ export function Training() {
   if (!drillsLoad.data) return <Loading />;
 
   const [w, exercises, clips] = drillsLoad.data;
-  const coach = coachLoad.data;
-  const active = exercises.filter((e) => e.status === "active");
-  const done = exercises.filter((e) => e.status !== "active");
-  const hasExperimentsPlaylist = Boolean(coach && coach.catalog_count > 0 && coach.plan.playlists.some((p) => p.slot === "experiments"));
+  const activeKeyCount = shownKeyCount ?? w.key_count ?? undefined;
+  const drillsMatchMode = activeKeyCount === (w.key_count ?? undefined);
+  const modeExercises = exercises.filter((e) => e.key_count == null || e.key_count === activeKeyCount);
+  const active = modeExercises.filter((e) => e.status === "active");
+  const currentDrill = active.find((e) => e.key_count === activeKeyCount);
+  const done = modeExercises.filter((e) => e.status !== "active");
 
   const reloadAll = () => {
     drillsLoad.reload();
     coachLoad.reload();
-  };
-
-  const openExperimentsPlaylist = () => {
-    flushSync(() => {
-      setActiveSlot("experiments");
-      setView("playlists");
-    });
-    window.setTimeout(() => {
-      playlistBanner.current?.focus({ preventScroll: true });
-    }, 30);
   };
 
   const playChart = async (chart: Pick<ExperimentTargetChart, "chart_id" | "map_id" | "mapset_id" | "title">) => {
@@ -257,7 +251,7 @@ export function Training() {
         rest_seconds: opts?.rest ?? 60,
         notes: opts?.notes ?? "",
         chart_id: opts?.chartId ?? null,
-      });
+      }, activeKeyCount ?? w.key_count ?? undefined);
       nav.toast(`Started drill: ${wk.template?.title ?? wk.title}`);
       setDrillTab("active");
       setView("drills");
@@ -274,7 +268,7 @@ export function Training() {
       (item) =>
         item.weakness.template &&
         !item.needs_retest &&
-        !active.some((a) => a.weakness_key === item.weakness.key),
+        !active.some((a) => a.key_count === w.key_count && a.weakness_key === item.weakness.key),
     ) ?? null;
   const allDrillsRecentlyDone =
     topCandidate == null &&
@@ -285,10 +279,9 @@ export function Training() {
   const weakestLabel = weakSkill?.label ?? coach?.model.weakest_skill ?? null;
 
   const subItems: { id: TrainingView; label: string; count?: number | null }[] = [
-    { id: "today", label: "Today" },
+    { id: "today", label: "Today's session" },
     { id: "playlists", label: "Playlists", count: coach?.plan.playlists.length ?? null },
-    { id: "drills", label: "Drills", count: active.length > 0 ? active.length : w.weaknesses.length || null },
-    { id: "experiments", label: "Experiments", count: coach?.experiments?.experiments.length ?? null },
+    { id: "drills", label: "Drills", count: active.length || (drillsMatchMode ? w.weaknesses.length : 0) || null },
     { id: "guides", label: "Guides", count: VIDEO_GUIDES.length },
   ];
 
@@ -304,23 +297,19 @@ export function Training() {
               <>
                 {nav.settings.auto_sync_quaver !== "0" && <span className="sep">·</span>}
                 <span className="mono">{coach.catalog_count.toLocaleString()} indexed charts</span>
-                <span className="sep">·</span>
-                <span className="mono">{coach.key_count}K</span>
+
               </>
             )}
           </div>
-          <h1 className="page-title">Training</h1>
-          <p className="page-sub">Adaptive Quaver playlists, surgical section drills, controlled experiments, and technique guides.</p>
+          <h1 className="page-title">Practice</h1>
+          {(activeKeyCount ?? w.key_count) ? <span className="kind-tag mono" aria-label="Active key mode">{activeKeyCount ?? w.key_count}K</span> : null}
+          <p className="page-sub">Structured daily sessions, adaptive Quaver playlists, surgical section drills, and technique guides.</p>
         </div>
         <div className="page-header-actions">
-          {coach && coach.available_key_counts.length > 1 && (
-            <div className="seg" role="group" aria-label="Key mode">
-              {coach.available_key_counts.map((kc) => (
-                <button key={kc} type="button" className={coach.key_count === kc ? "on" : ""} onClick={() => setKeyCount(kc)}>
-                  {kc}K
-                </button>
-              ))}
-            </div>
+          {coachLoad.data && coachLoad.data.coach.available_key_counts.length > 1 && (
+            <select className="input" aria-label="Key mode" value={activeKeyCount ?? ""} onChange={(e) => setKeyCount(Number(e.target.value))}>
+              {coachLoad.data.coach.available_key_counts.map((kc) => <option key={kc} value={kc}>{kc}K</option>)}
+            </select>
           )}
           <button type="button" className="btn" disabled={busy} onClick={() => void syncQuaver()}>
             <ISync /> Sync replays
@@ -331,7 +320,8 @@ export function Training() {
               ...(clips.length > 0
                 ? [{ id: "clean", label: `Clean ${clips.length} drill clip${clips.length === 1 ? "" : "s"}`, disabled: busy, onSelect: () => void cleanAllClips() }]
                 : []),
-              { id: "validation", label: "Model validation audit", onSelect: () => nav.go("progress", undefined, "validation") },
+              { id: "experiments", label: "Experiments (Research Lab)", onSelect: () => nav.go("research", undefined, "experiments") },
+              { id: "validation", label: "Model validation (Research Lab)", onSelect: () => nav.go("research", undefined, "validation") },
               { id: "skills", label: "Open Skill profile", onSelect: () => nav.go("progress", undefined, "skills") },
             ]}
           />
@@ -396,18 +386,18 @@ export function Training() {
           )}
 
           {/* Active drill shortcut if one is currently running */}
-          {active.length > 0 && (
+          {currentDrill && (
             <section className="action-strip">
               <div className="action-strip-copy">
                 <div className="meta-line" style={{ marginBottom: 4 }}>
                   <span className="eyebrow">Active section drill</span>
                   <span className="sep">·</span>
-                  <span className="mono">{(active[0].coaching?.auto_reps ?? active[0].imported_attempts) + active[0].manual_attempts}/{active[0].target_reps} reps</span>
+                  <span className="mono">{(currentDrill.coaching?.auto_reps ?? currentDrill.imported_attempts) + currentDrill.manual_attempts}/{currentDrill.target_reps} reps</span>
                   <span className="sep">·</span>
-                  <span className="mono">{(active[0].coaching?.recommended_rate ?? active[0].rate).toFixed(2)}×</span>
+                  <span className="mono">{(currentDrill.coaching?.recommended_rate ?? currentDrill.rate).toFixed(2)}×</span>
                 </div>
-                <h2>{active[0].title}</h2>
-                <p>{active[0].coaching?.headline ?? active[0].purpose}</p>
+                <h2>{currentDrill.title}</h2>
+                <p>{currentDrill.coaching?.headline ?? currentDrill.purpose}</p>
               </div>
               <button
                 type="button"
@@ -574,7 +564,8 @@ export function Training() {
       {/* ============================================================
           SUB-VIEW 3: DRILLS (Active / Suggested / History filter)
           ============================================================ */}
-      {view === "drills" && (
+      {view === "drills" && !drillsMatchMode && <Loading />}
+      {view === "drills" && drillsMatchMode && (
         <div className="stack" style={{ gap: 16 }}>
           <div className="row wrap" style={{ justifyContent: "space-between", gap: 10 }}>
             <div className="seg" role="tablist" aria-label="Drill status filter">
@@ -604,8 +595,8 @@ export function Training() {
               />
             ) : allDrillsRecentlyDone ? (
               <div className="band">
-                <Empty title="All top drills recently completed" compact>
-                  Play a few full songs in Quaver so RhythmSync can check retention before queuing new drills — or pick any weakness manually under Suggested.
+                <Empty title="Top drills completed" compact>
+                  Check the full-song retest status under Completed. New drill suggestions can appear when the weakness recurs.
                   <div className="row" style={{ justifyContent: "center", gap: 8, marginTop: 10 }}>
                     <button type="button" className="btn small" onClick={() => setDrillTab("suggested")}>
                       Browse Suggested
@@ -647,7 +638,7 @@ export function Training() {
                   <WeaknessRow
                     key={item.weakness.key}
                     item={item}
-                    isActive={active.some((e) => e.weakness_key === item.weakness.key)}
+                    isActive={active.some((e) => e.key_count === w.key_count && e.weakness_key === item.weakness.key)}
                     busy={busy}
                     onStart={(opts) => void quickStart(item.weakness, opts)}
                   />
@@ -671,25 +662,7 @@ export function Training() {
       )}
 
       {/* ============================================================
-          SUB-VIEW 4: EXPERIMENTS (Single dedicated owner)
-          ============================================================ */}
-      {view === "experiments" && (
-        coachLoad.loading && !coach ? <Loading /> :
-        coach?.experiments ? (
-          <ExperimentsCard
-            suite={coach.experiments}
-            onOpenExperimentsPlaylist={hasExperimentsPlaylist ? openExperimentsPlaylist : undefined}
-            onPlayChart={playChart}
-          />
-        ) : (
-          <div className="band">
-            <Empty title="No experiments generated yet" compact>Play a few more validated charts to generate targeted coaching hypotheses.</Empty>
-          </div>
-        )
-      )}
-
-      {/* ============================================================
-          SUB-VIEW 5: GUIDES (Dedicated technique & hand safety view)
+          SUB-VIEW 4: GUIDES (Dedicated technique & hand safety view)
           ============================================================ */}
       {view === "guides" && <HandGuidesLibrary />}
     </div>
@@ -1521,7 +1494,7 @@ function RecommendedDrillHero({
           <div>
             <div className="faint xs">Session plan</div>
             <div style={{ fontWeight: 500 }}>5 reps · 60 s rest</div>
-            <div className="faint xs">Goal: {t.target}</div>
+            <div className="faint xs">{t.target}</div>
           </div>
         </div>
       </div>
@@ -1649,6 +1622,9 @@ function ActiveDrillCard({ e, reload, compact }: { e: Exercise; reload: () => vo
   };
 
   const ev = e.evaluation;
+  const retestGoalMetAt = "retest_goal_met_at" in e && typeof e.retest_goal_met_at === "number"
+    ? e.retest_goal_met_at
+    : null;
   const pct = Math.min(100, Math.round((totalReps / Math.max(1, e.target_reps)) * 100));
   const readyToFinish = totalReps >= e.target_reps || c?.stage === "retest_ready";
 
@@ -1673,7 +1649,17 @@ function ActiveDrillCard({ e, reload, compact }: { e: Exercise; reload: () => vo
             <span>started {fmtDate(e.created_at)}{e.completed_at ? ` · finished ${fmtDate(e.completed_at)}` : ""}</span>
           </div>
           <h2 style={{ margin: "4px 0", fontSize: compact ? 17 : 20, fontWeight: 600 }}>{e.title}</h2>
+          {e.key_count == null && <span className="kind-tag">Key mode unknown</span>}
           <p className="muted small" style={{ margin: 0 }}>{e.purpose}</p>
+          {e.status === "completed" && (
+            <p className="small muted" style={{ margin: "4px 0 0" }}>
+              {retestGoalMetAt != null
+                ? <>Full-song goal met on {fmtDate(retestGoalMetAt)}. <span className="faint">{e.target}</span></>
+                : ev.retest.n_plays + ev.retention.n_plays > 0
+                  ? "Full-song goal still to reach."
+                  : e.source_chart_id != null ? "Awaiting a measurable full-song retest." : "No source chart for a retest."}
+            </p>
+          )}
         </div>
         <div style={{ textAlign: "right", minWidth: 150 }}>
           <div className="mono" style={{ fontSize: 22, fontWeight: 600 }}>{totalReps}<span className="faint"> / {e.target_reps}</span></div>
@@ -1710,11 +1696,11 @@ function ActiveDrillCard({ e, reload, compact }: { e: Exercise; reload: () => vo
             <div className="drill-step">
               <span className="step-num">3</span>
               <div>
-                <div className="faint xs">Clean threshold</div>
+                <div className="faint xs">Clean rep goal</div>
                 <div style={{ fontWeight: 500 }}>{c ? c.threshold_label : e.target}</div>
                 <div className="faint xs">
                   {c?.baseline_median != null
-                    ? `Baseline ${fmtNum(c.baseline_median, 1)} ${unit}${c.latest_metric != null ? ` · Latest ${fmtNum(c.latest_metric, 1)} ${unit}` : ""}`
+                    ? `Saved grading baseline ${fmtNum(c.baseline_median, 1)} ${unit}${c.latest_metric != null ? ` · Latest measured ${fmtNum(c.latest_metric, 1)} ${unit}` : ""}`
                     : rateReason}
                 </div>
               </div>
@@ -1804,7 +1790,7 @@ function ActiveDrillCard({ e, reload, compact }: { e: Exercise; reload: () => vo
               </div>
               <div className="clean-list">
                 {gradedReps.slice(0, 6).map((g, i) => {
-                  const tier = g.tier || (g.clean ? "clean" : "building");
+                  const tier = g.tier;
                   const tierLabel = tier === "clean" ? "Clean" : tier === "progress" ? "Progress" : "Building";
                   const tierCls = tier === "clean" ? "good" : tier === "progress" ? "accent" : "warn";
                   return (
@@ -1953,6 +1939,9 @@ function WeaknessRow({
   const [notes, setNotes] = useState("");
   const [pickIdx, setPickIdx] = useState(0);
   const { weakness: w, needs_retest, recently_completed_at } = item;
+  const retestGoalMetAt = "retest_goal_met_at" in item && typeof item.retest_goal_met_at === "number"
+    ? item.retest_goal_met_at
+    : null;
   const choices: Suggestion[] = [
     ...(item.suggestion ? [item.suggestion] : []),
     ...(item.alternatives ?? []),
@@ -1975,12 +1964,15 @@ function WeaknessRow({
             <span className={`state-tag ${w.status === "verified" ? "good" : ""}`}>
               {w.status === "verified" ? "Verified" : "Emerging"} · {w.plays_present}/{w.plays_eligible}
             </span>
-            {needs_retest && (
-              <span
-                className="state-tag accent"
-                title={recently_completed_at ? `Completed ${fmtDate(recently_completed_at)} — play full charts in Quaver to verify retention` : undefined}
-              >
-                Completed · awaiting retest
+            {retestGoalMetAt != null && (
+              <span className="state-tag good" title={fmtDate(retestGoalMetAt)}>Full-song goal met</span>
+            )}
+            {retestGoalMetAt != null && !needs_retest && (
+              <span className="state-tag warn">Weakness recurred</span>
+            )}
+            {needs_retest && retestGoalMetAt == null && (
+              <span className="state-tag accent" title={recently_completed_at ? fmtDate(recently_completed_at) : undefined}>
+                Completed · goal pending on full song
               </span>
             )}
           </div>
@@ -2058,7 +2050,7 @@ function WeaknessRow({
 function PhaseCell({ p, unit }: { p: Phase; unit: string }) {
   return (
     <div className="compare-tile">
-      <div className="row"><b style={{ fontWeight: 550 }}>{p.label}</b><span className="grow" /><span className="faint xs mono">{p.n_plays}</span></div>
+      <div className="row" title={p.description}><b style={{ fontWeight: 550 }}>{p.label === "Baseline" ? "Comparison baseline" : p.label}</b><span className="grow" /><span className="faint xs mono">{p.n_plays}</span></div>
       <div className="mono" style={{ fontSize: 17, margin: "4px 0" }}>{p.median != null ? `${fmtNum(p.median)} ${unit}` : "—"}</div>
       {p.vs_baseline && <><CiTrack ci={p.vs_baseline} span={10} /><div className="faint xs">{fmtCi(p.vs_baseline, unit)}</div></>}
       <div className="xs muted" style={{ marginTop: 4 }}>{p.verdict}</div>

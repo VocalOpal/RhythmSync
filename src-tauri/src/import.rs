@@ -761,7 +761,8 @@ pub fn import_replay(store: &Store, cache: &mut ChartCache, path: &Path, index: 
     let key_count = chart.as_ref().map(|(_, c)| c.key_count).or_else(|| quaver::qua::key_count_for_mode_id(replay.mode));
     let fallback_spd = match key_count {
         Some(7) => snap.scroll_speed_7k,
-        _ => snap.scroll_speed_4k,
+        Some(4) => snap.scroll_speed_4k,
+        _ => None,
     };
     let scroll_speed = quaver_db_score_scroll_speed(quaver_dir, path, &replay.map_md5, replay.accuracy).or(fallback_spd);
     let frame_quant_ms = replay.estimate_frame_step_ms();

@@ -63,7 +63,7 @@ pub const TAG_META: [TagMeta; 30] = [
     TagMeta { bit: tag::JACK, key: "jack", label: "Jacks", rule: "Same lane repeated from the previous row, gap <= 300 ms", tier: "core", category: "Jacks" },
     TagMeta { bit: tag::STREAM, key: "stream", label: "Single streams", rule: "8+ consecutive single notes, gaps <= 180 ms, no jacks", tier: "core", category: "Streams" },
     TagMeta { bit: tag::JUMPSTREAM, key: "jumpstream", label: "Jumpstreams", rule: "Fast stream (8+ rows, <= 180 ms) with regular 2-note jumps (>= 2 rows & >= 15%)", tier: "core", category: "Streams" },
-    TagMeta { bit: tag::HANDSTREAM, key: "handstream", label: "Handstreams", rule: "Fast stream (8+ rows, <= 180 ms) with regular 3+ note hands/quads (>= 2 rows & >= 12%)", tier: "core", category: "Streams" },
+    TagMeta { bit: tag::HANDSTREAM, key: "handstream", label: "Handstreams", rule: "Fast stream (8+ rows, <= 180 ms) with regular wide chords (>= 2 rows & >= 12%)", tier: "core", category: "Streams" },
     TagMeta { bit: tag::TRILL, key: "trill", label: "Trills", rule: "4+ single notes alternating between two lanes, gaps <= 200 ms", tier: "core", category: "Tech" },
     TagMeta { bit: tag::STAIRCASE, key: "staircase", label: "Staircases", rule: "4+ single notes stepping one lane at a time in one direction, gaps <= 200 ms", tier: "core", category: "Tech" },
     TagMeta { bit: tag::LONG_NOTE, key: "long_note", label: "Long-note heads", rule: "Head of a long note (noodle)", tier: "core", category: "Long Notes" },
@@ -73,7 +73,7 @@ pub const TAG_META: [TagMeta; 30] = [
     TagMeta { bit: tag::MINIJACK, key: "minijack", label: "Minijacks", rule: "Short 2–3 note same-lane burst, gaps <= 250 ms", tier: "advanced", category: "Jacks" },
     TagMeta { bit: tag::LONGJACK, key: "longjack", label: "Longjacks / vibro", rule: "Sustained 4+ note same-lane jack run, gaps <= 250 ms", tier: "advanced", category: "Jacks" },
     TagMeta { bit: tag::CHORDJACK, key: "chordjack", label: "Chordjacks / jumpjacks", rule: "3+ consecutive chords (<= 260 ms) sharing repeating lanes", tier: "advanced", category: "Jacks" },
-    TagMeta { bit: tag::HAND_CHORD, key: "hand_chord", label: "Hands & quads", rule: "3 or 4 notes pressed simultaneously", tier: "advanced", category: "Density" },
+    TagMeta { bit: tag::HAND_CHORD, key: "hand_chord", label: "Hands & quads", rule: "Simultaneous notes at least as wide as a hand (minimum 3)", tier: "advanced", category: "Density" },
     TagMeta { bit: tag::ONE_HAND_TRILL, key: "one_hand_trill", label: "One-handed trills", rule: "Single-note trill confined to one hand (e.g. lanes 1–2 or 3–4)", tier: "advanced", category: "Tech" },
     TagMeta { bit: tag::SPLIT_TRILL, key: "split_trill", label: "Two-handed trills", rule: "Single-note trill alternating between left and right hands", tier: "advanced", category: "Tech" },
     TagMeta { bit: tag::JUMPTRILL, key: "jumptrill", label: "Jumptrills", rule: "4+ rows alternating between two one-handed 2-note jumps (e.g. 12↔34), gaps <= 200 ms", tier: "advanced", category: "Tech" },
@@ -104,9 +104,9 @@ pub const TAGS: [(u32, &str, &str, &str); 30] = {
     out
 };
 
-/// Map a 1-based lane to hand: 0 = left, 1 = right, 2 = center thumb (7K lane 4).
+/// Map a 1-based lane to hand: 0 = left, 1 = right, 2 = center lane on odd key modes.
 pub fn hand_of(lane: u8, key_count: u8) -> u8 {
-    let k = key_count.max(2);
+    let k = key_count;
     if k % 2 == 1 && lane == (k / 2) + 1 {
         2
     } else if lane <= k / 2 {
@@ -142,6 +142,8 @@ const FAST_GAP: f64 = 200.0;
 /// Classify playable notes. `notes` must be sorted by start time (as charts are).
 /// Returns contexts indexed by `note.index` (mines get an empty context).
 pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContext> {
+    let hand_width = usize::from(key_count / 2).max(3);
+    let bridge_width = usize::from(key_count).clamp(2, 4);
     let rate = if rate > 0.0 { rate } else { 1.0 };
     let n_total = notes.iter().map(|n| n.index + 1).max().unwrap_or(0);
     let playable: Vec<&ChartNote> = notes.iter().filter(|n| !n.is_mine).collect();
@@ -246,7 +248,7 @@ pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContex
             if row.len() >= 2 {
                 c.tags |= tag::CHORD;
             }
-            if row.len() >= 3 {
+            if row.len() >= hand_width {
                 c.tags |= tag::HAND_CHORD;
             }
             if let Some(e) = n.end_ms {
@@ -416,9 +418,12 @@ pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContex
         let mut end = ri;
         let mut gap_sum = 0.0;
         while end + 1 < rows.len() && row_gap(end + 1) <= STREAM_GAP {
-            // Quads on 4K inevitably overlap the adjacent row (osu!mania Quadstream); allow that single bridge
-            // without letting pure chordjacks or single-note jacks slip into streams.
-            let quad_bridge = rows[end].len() >= key_count as usize || rows[end + 1].len() >= key_count as usize;
+            // Dense rows can overlap the next chord in a stream. Identical rows are chordjacks.
+            let before = &rows[end];
+            let after = &rows[end + 1];
+            let quad_bridge = before.len().max(after.len()) >= bridge_width
+                && (before.len() != after.len()
+                    || before.iter().any(|a| !after.iter().any(|b| b.lane == a.lane)));
             if row_has_jack(end + 1, &ctx) && !quad_bridge {
                 break;
             }
@@ -430,7 +435,7 @@ pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContex
             stream_runs.push((start, end, gap_sum / (len - 1) as f64));
         }
         if len >= 8 {
-            let hand_rows = rows[start..=end].iter().filter(|r| r.len() >= 3).count();
+            let hand_rows = rows[start..=end].iter().filter(|r| r.len() >= hand_width).count();
             let chord_rows = rows[start..=end].iter().filter(|r| r.len() >= 2).count();
             let bit = if hand_rows >= 2 && (hand_rows as f64 / len as f64 >= 0.12 || hand_rows >= 3) {
                 tag::HANDSTREAM
@@ -598,8 +603,8 @@ pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContex
     while ri < rows.len() {
         let mut end = ri;
         while end + 1 < rows.len()
-            && rows[end].len() == 2
-            && rows[end + 1].len() == 2
+            && rows[end].len() >= 2
+            && rows[end + 1].len() >= 2
             && row_gap(end + 1) <= FAST_GAP
             && lanes_of(end).iter().all(|l| !lanes_of(end + 1).contains(l))
             && (end == ri || lanes_of(end + 1) == lanes_of(end - 1))
@@ -609,9 +614,11 @@ pub fn classify(notes: &[ChartNote], key_count: u8, rate: f64) -> Vec<NoteContex
         if end - ri + 1 >= 4 {
             let l0 = lanes_of(ri);
             let l1 = lanes_of(ri + 1);
-            let one_hand_0 = hand_of(l0[0], key_count) == hand_of(l0[1], key_count) && hand_of(l0[0], key_count) != 2;
-            let one_hand_1 = hand_of(l1[0], key_count) == hand_of(l1[1], key_count) && hand_of(l1[0], key_count) != 2;
-            if one_hand_0 && one_hand_1 {
+            let one_hand = |lanes: &[u8]| {
+                let hand = hand_of(lanes[0], key_count);
+                hand != 2 && lanes.iter().all(|&lane| hand_of(lane, key_count) == hand)
+            };
+            if one_hand(&l0) && one_hand(&l1) {
                 mark(&mut ctx, ri, end, tag::JUMPTRILL);
             } else {
                 mark(&mut ctx, ri, end, tag::SPLIT_CHORDTRILL);
@@ -636,6 +643,50 @@ mod tests {
             .enumerate()
             .map(|(i, &(t, l))| ChartNote { index: i, start_ms: t, end_ms: None, lane: l, is_mine: false })
             .collect()
+    }
+
+    #[test]
+    fn detects_alternating_chords_and_scaled_handstreams_across_modes() {
+        for (keys, left, right) in [
+            (5, &[1, 2][..], &[4, 5][..]),
+            (6, &[1, 2, 3][..], &[4, 5, 6][..]),
+            (8, &[1, 2, 3, 4][..], &[5, 6, 7, 8][..]),
+            (9, &[1, 2, 3, 4][..], &[6, 7, 8, 9][..]),
+            (10, &[1, 2, 3, 4, 5][..], &[6, 7, 8, 9, 10][..]),
+        ] {
+            let spec: Vec<_> = (0..8).flat_map(|row| {
+                let lanes = if row % 2 == 0 { left } else { right };
+                lanes.iter().map(move |&lane| (row * 100, lane))
+            }).collect();
+            let ctx = classify(&notes(&spec), keys, 1.0);
+            assert!(ctx.iter().all(|n| n.tags & tag::JUMPTRILL != 0), "{keys}K chord trill");
+            let stream = if keys == 5 { tag::JUMPSTREAM } else { tag::HANDSTREAM };
+            assert!(ctx.iter().all(|n| n.tags & stream != 0), "{keys}K stream");
+        }
+    }
+
+    #[test]
+    fn quads_bridge_overlapping_rows_but_repeated_quads_are_chordjacks() {
+        let alternating: Vec<_> = (0..8).flat_map(|row| {
+            let lanes: &[u8] = if row % 2 == 0 { &[1, 2, 3, 4] } else { &[1, 5] };
+            lanes.iter().map(move |&lane| (row * 100, lane))
+        }).collect();
+        let ctx = classify(&notes(&alternating), 10, 1.0);
+        assert!(ctx.iter().all(|n| n.tags & tag::JUMPSTREAM != 0));
+
+        let repeated: Vec<_> = (0..8).flat_map(|row| (1..=4).map(move |lane| (row * 100, lane))).collect();
+        let ctx = classify(&notes(&repeated), 10, 1.0);
+        assert!(ctx.iter().all(|n| n.tags & tag::CHORDJACK != 0 && n.tags & tag::JUMPSTREAM == 0));
+    }
+
+    #[test]
+    fn narrow_cross_hand_chords_stay_jumpstreams_in_wider_modes() {
+        let spec: Vec<_> = (0..8).flat_map(|row| {
+            let lanes = if row % 2 == 0 { [1, 2, 7] } else { [3, 8, 9] };
+            lanes.into_iter().map(move |lane| (row * 100, lane))
+        }).collect();
+        let ctx = classify(&notes(&spec), 10, 1.0);
+        assert!(ctx.iter().all(|n| n.tags & tag::HAND_CHORD == 0 && n.tags & tag::JUMPSTREAM != 0));
     }
 
     #[test]

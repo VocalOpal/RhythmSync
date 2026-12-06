@@ -528,12 +528,6 @@ impl Default for AciState {
 }
 
 impl AciState {
-    /// Half the calibrated interval width in standardized units.
-    pub fn quantile_multiplier(&self) -> f64 {
-        let (lo, hi) = self.distribution(0.0, 1.0, |x| x).interval;
-        (hi - lo) / 2.0
-    }
-
     fn distribution(&self, location: f64, scale: f64, native: impl Fn(f64) -> f64) -> EmpiricalForecast {
         static PRIOR: std::sync::OnceLock<[f64; 41]> = std::sync::OnceLock::new();
         let prior = PRIOR.get_or_init(|| std::array::from_fn(|k| {

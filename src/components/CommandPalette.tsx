@@ -23,7 +23,7 @@ interface PaletteItem {
   run: () => void;
 }
 
-const PAGE_ORDER: Page[] = ["home", "library", "session", "training", "progress", "calibration", "devices", "settings"];
+const PAGE_ORDER: Page[] = ["home", "training", "library", "progress", "calibration", "research", "settings", "session"];
 
 export function CommandPalette({
   open,
@@ -65,9 +65,14 @@ export function CommandPalette({
         id: `page:${p}`,
         group: "Destinations",
         title: PAGE_LABELS[p],
-        subtitle: subs.length > 0 ? subs.map((s) => s.label).join(" · ") : p === "home" ? "Studio overview & latest play" : "All imported replays",
-        shortcut: `Alt+${idx + 1}`,
-        searchText: `${PAGE_LABELS[p]} ${subs.map((s) => `${s.label} ${s.description ?? ""}`).join(" ")}`.toLowerCase(),
+        subtitle:
+          subs.length > 0
+            ? subs.map((s) => s.label).join(" · ")
+            : p === "home"
+              ? "Personal coaching overview & recent activity"
+              : "All imported replays & contextual inspector",
+        shortcut: idx < 7 ? `Alt+${idx + 1}` : undefined,
+        searchText: `${PAGE_LABELS[p]} ${p === "home" ? "home today coach" : ""} ${p === "library" ? "library plays replays" : ""} ${p === "settings" ? "quaver osu devices profiles hardware" : ""} ${subs.map((s) => `${s.label} ${s.description ?? ""}`).join(" ")}`.toLowerCase(),
         run: () => nav.go(p),
       });
       subs.forEach((s, si) => {
@@ -82,6 +87,33 @@ export function CommandPalette({
         });
       });
     });
+
+    dests.push(
+      {
+        id: "games:quaver",
+        group: "Destinations",
+        title: "Settings › Games & Devices › Quaver",
+        subtitle: "Quaver folder, replay sync, FPS settings, and drill clips",
+        searchText: "quaver folder sync fps settings clips devices games",
+        run: () => nav.goGames("quaver"),
+      },
+      {
+        id: "games:osu",
+        group: "Destinations",
+        title: "Settings › Games & Devices › osu!mania",
+        subtitle: "osu!lazer / osu!stable folders and replay sync",
+        searchText: "osu mania lazer stable folder sync devices games",
+        run: () => nav.goGames("osu"),
+      },
+      {
+        id: "games:profiles",
+        group: "Destinations",
+        title: "Settings › Games & Devices › Hardware profiles",
+        subtitle: "Keyboard, audio, and display setups tagged on plays",
+        searchText: "hardware profiles devices keyboard audio monitor setup",
+        run: () => nav.goGames("profiles"),
+      },
+    );
 
     const actions: PaletteItem[] = [
       {
@@ -295,7 +327,7 @@ export function CommandPalette({
         <div className="palette-foot">
           <span><span className="kbd">↑</span> <span className="kbd">↓</span> navigate</span>
           <span><span className="kbd">Enter</span> open</span>
-          <span><span className="kbd">Alt+1–8</span> areas · <span className="kbd">Alt+Shift+1–5</span> sub-views</span>
+          <span><span className="kbd">Alt+1–7</span> areas · <span className="kbd">Alt+Shift+1–5</span> sub-views</span>
         </div>
       </div>
     </div>

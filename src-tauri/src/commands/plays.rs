@@ -537,12 +537,22 @@ pub async fn get_session(state: State<'_, AppState>, id: i64) -> R<SessionRespon
             ),
             None => (None, None, None, None),
         };
-        let key_count = play.key_count.unwrap_or(4).max(1) as usize;
+        let key_count = play.key_count.and_then(|k| usize::try_from(k).ok()).filter(|&k| k > 0);
         let qcfg = qdir.as_deref().and_then(crate::system::read_quaver_config);
         let lane_keys: Vec<String> = dev_layout
             .as_deref()
-            .and_then(|l| crate::system::parse_key_layout(l, key_count))
+            .and_then(|layout| {
+                let key_count = key_count?;
+                // Match the complete prefix so 1K cannot accidentally pick 11K.
+                let mode = format!("{key_count}K");
+                let segment = layout.split(['|', '\n']).find(|part| {
+                    part.split_once(':').is_some_and(|(prefix, _)| prefix.trim().eq_ignore_ascii_case(&mode))
+                });
+                let layout = segment.or_else(|| (!layout.contains(':')).then_some(layout))?;
+                crate::system::parse_key_layout(layout, key_count)
+            })
             .or_else(|| {
+                let key_count = key_count?;
                 let qc = qcfg.as_ref()?;
                 let raw = match key_count {
                     4 => &qc.keys_4k,
@@ -626,23 +636,26 @@ pub async fn get_home(state: State<'_, AppState>) -> R<Value> {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
         let plays = all_plays(&s)?;
         let recent: Vec<&PlaySummary> = plays.iter().take(6).collect();
-        let recs = play_records(&s)?;
+        let key_count = latest_training_key_count(&s.conn)?;
+        let recs = play_records(&s.conn, key_count)?;
         let weak = training::detect_weaknesses(&recs, 20);
         let active_ex: Vec<Value> = {
-            let mut st = s.conn.prepare("SELECT id, title, created_at, target_reps, metric_key, practice_chart_id, rate, baseline_json FROM exercises WHERE status='active' ORDER BY created_at DESC LIMIT 3").map_err(e)?;
+            let mut st = s.conn.prepare(
+                "SELECT e.id, e.title, e.created_at, e.target_reps, e.metric_key, e.practice_chart_id, e.rate, e.baseline_json
+                 FROM exercises e LEFT JOIN charts c ON c.id = e.source_chart_id
+                 WHERE e.status = 'active' AND COALESCE(c.key_count, json_extract(e.baseline_json, '$.key_count')) IS ?1
+                 ORDER BY e.created_at DESC LIMIT 3"
+            ).map_err(e)?;
             let raw: Vec<(i64, String, i64, i64, String, Option<i64>, f64, String)> = st
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
+                .query_map([key_count], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))
                 .map_err(e)?
                 .flatten()
                 .collect();
             raw.into_iter()
                 .map(|(id, title, created_at, target_reps, mkey, pchart, rate, base_json)| {
-                    let base_med = serde_json::from_str::<Value>(&base_json)
-                        .ok()
-                        .and_then(|v| v["median"].as_f64())
-                        .filter(|v| v.is_finite());
-                    let dplays = exercise_drill_plays(&s, id, pchart, created_at, None).unwrap_or_default();
-                    let coaching = training::coach_exercise(&mkey, rate, target_reps.max(1) as usize, base_med, &dplays);
+                    let baseline = serde_json::from_str(&base_json).unwrap_or(Value::Null);
+                    let dplays = exercise_drill_plays(&s.conn, Some(id), pchart, created_at, None, &mkey).unwrap_or_default();
+                    let coaching = exercise_coaching(&mkey, rate, target_reps, &baseline, &dplays);
                     json!({
                         "id": id,
                         "title": title,
@@ -671,7 +684,7 @@ pub async fn get_home(state: State<'_, AppState>) -> R<Value> {
                 tasks.push(json!({"key": k, "title": t, "detail": "No reliable run yet for your current setup.", "to": "calibration"}));
             }
         }
-        let drill_history = load_drill_history(&s);
+        let drill_history = load_drill_history(&s, key_count);
         let now = now_ms();
         let next = if plays.is_empty() {
             json!({"title": "Import your Quaver plays", "detail": "RhythmSync reads replays directly from your Quaver folder. Nothing leaves your computer.", "action": "scan"})
@@ -691,7 +704,7 @@ pub async fn get_home(state: State<'_, AppState>) -> R<Value> {
             json!({"title": "Keep playing", "detail": "No recurring weakness is confirmed yet. More validated plays sharpen the picture.", "action": "library"})
         };
         Ok(json!({
-            "recent": recent, "weaknesses": weak.iter().take(3).collect::<Vec<_>>(), "active_exercises": active_ex,
+            "recent": recent, "key_count": key_count, "weaknesses": weak.iter().take(3).collect::<Vec<_>>(), "active_exercises": active_ex,
             "calibration_tasks": tasks, "next": next,
             "validated_plays": recs.len(), "total_plays": plays.len(), "hero_image": db::get_setting(&s.conn, "hero_image"),
         }))

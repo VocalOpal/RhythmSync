@@ -101,7 +101,7 @@ export function DotTrend({ points, height = 150, unit = "" }: { points: { x: num
           <text x={pad.l} y={height - 4} textAnchor="start">{new Date(x0).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}</text>
           {x1 !== x0 && <text x={w - pad.r} y={height - 4} textAnchor="end">{new Date(x1).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}</text>}
         </g>
-        {roll.length > 2 && <polyline points={roll.map((p) => p.join(",")).join(" ")} fill="none" stroke="var(--pink)" strokeWidth="1.8" opacity=".8" />}
+        {roll.length > 2 && <polyline points={roll.map((p) => p.join(",")).join(" ")} fill="none" stroke="var(--text-3)" strokeDasharray="4 3" strokeWidth="1.6" />}
         {points.map((p, i) => (
           <circle key={i} cx={sx(p.x)} cy={sy(p.y)} r={hover === i ? 5.5 : 3.6} fill="var(--violet)" opacity={0.85} onMouseEnter={() => setHover(i)} />
         ))}
@@ -125,7 +125,7 @@ export const SESSION_METRICS: { k: SessionMetric; label: string; hint: string }[
 ];
 
 export interface SessionPoint {
-  start_ms: number; plays: number; completed: number; accuracy_median: number; accuracy_q25: number; accuracy_q75: number;
+  start_ms: number; end_ms: number; best_play_id: number; plays: number; completed: number; accuracy_median: number; accuracy_q25: number; accuracy_q75: number;
   spread_median: number | null; bias_median: number | null; best_label: string; best_accuracy: number; gap_days: number | null;
 }
 
@@ -137,69 +137,143 @@ const fmtVal = (v: number, m: SessionMetric) =>
   m === "accuracy" ? `${v.toFixed(1)}%` : m === "completed" ? `${v.toFixed(0)}%` : m === "spread" ? `${v.toFixed(1)} ms` : `${Math.abs(v).toFixed(0)} ms ${v < 0 ? "early" : "late"}`;
 const shortDate = (ms: number) => new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 
-/** One column per play session, evenly spaced so long breaks don't squash the chart; breaks are marked instead. */
-export function SessionChart({ sessions, metric, height = 260, onOpen }: { sessions: SessionPoint[]; metric: SessionMetric; height?: number; onOpen?: (s: SessionPoint) => void }) {
+/** One column per sitting; shaded columns contain plays in a comparison window. */
+export function SessionChart({
+  sessions,
+  metric,
+  firstRange,
+  latestRange,
+  windowSize,
+  height = 240,
+  onOpen,
+}: {
+  sessions: SessionPoint[];
+  metric: SessionMetric;
+  firstRange: [number, number] | null;
+  latestRange: [number, number] | null;
+  windowSize: number;
+  height?: number;
+  onOpen?: (s: SessionPoint) => void;
+}) {
   const [ref, w] = useWidth(800);
   const [hover, setHover] = useState<number | null>(null);
-  const pts = sessions.map((s, i) => ({ s, i, v: sessionValue(s, metric) })).filter((p) => p.v != null) as { s: SessionPoint; i: number; v: number }[];
-  if (pts.length === 0) return <div ref={ref} className="faint small" style={{ height, display: "grid", placeItems: "center" }}>No sessions with this measure yet.</div>;
-  const pad = { l: 52, r: 18, t: 16, b: 40 };
+  const pts = sessions.flatMap((s, i) => {
+    const v = sessionValue(s, metric);
+    return v == null ? [] : [{ s, i, v }];
+  });
+  if (pts.length === 0) return <div ref={ref} className="progress-chart-empty">No sittings with this measure yet.</div>;
+
+  const pad = { l: 48, r: 16, t: 26, b: 30 };
+  const plotH = height - pad.t - pad.b;
   const invert = metric === "spread";
-  const vals = pts.flatMap((p) => (metric === "accuracy" ? [p.s.accuracy_q25, p.s.accuracy_q75, p.v] : [p.v]));
-  let y0 = Math.min(...vals), y1 = Math.max(...vals);
-  if (metric === "bias") { const m = Math.max(Math.abs(y0), Math.abs(y1), 10); y0 = -m; y1 = m; }
-  if (metric === "completed") { y0 = 0; y1 = 100; }
-  if (y1 - y0 < 4) { y0 -= 2; y1 += 2; }
-  const yp = metric === "completed" || metric === "bias" ? 0 : (y1 - y0) * 0.12;
-  y0 -= yp; y1 += yp;
+  const vals = pts.flatMap((p) => metric === "accuracy" ? [p.s.accuracy_q25, p.s.accuracy_q75, p.v] : [p.v]);
+  let lo = Math.min(...vals);
+  let hi = Math.max(...vals);
+  if (metric === "bias") {
+    hi = Math.max(Math.abs(lo), Math.abs(hi), 10);
+    lo = -hi;
+  } else if (metric === "completed") {
+    lo = 0;
+    hi = 100;
+  } else {
+    const padding = Math.max(2, (hi - lo) * 0.12);
+    lo = Math.max(0, lo - padding);
+    hi = metric === "accuracy" ? Math.min(100, hi + padding) : hi + padding;
+  }
+
   const n = sessions.length;
-  const colW = (w - pad.l - pad.r) / Math.max(1, n);
+  const colW = (w - pad.l - pad.r) / n;
   const sx = (i: number) => pad.l + colW * (i + 0.5);
-  const sy = (v: number) => { const t = (v - y0) / (y1 - y0); return pad.t + (invert ? t : 1 - t) * (height - pad.t - pad.b); };
-  const ticks = [y0 + (y1 - y0) * 0.1, (y0 + y1) / 2, y1 - (y1 - y0) * 0.1];
-  const line = pts.map((p, k) => `${k ? "L" : "M"} ${sx(p.i)} ${sy(p.v)}`).join(" ");
-  // label every k-th session so dates never overlap
-  const every = Math.max(1, Math.ceil(58 / colW));
-  const hv = hover != null ? pts.find((p) => p.i === hover) : null;
+  const sy = (v: number) => {
+    const t = (v - lo) / (hi - lo);
+    return pad.t + (invert ? t : 1 - t) * plotH;
+  };
+  const ticks = Array.from({ length: 5 }, (_, i) => lo + (hi - lo) * i / 4);
+  const line = pts.map((p, i) => (i ? "L" : "M") + " " + sx(p.i) + " " + sy(p.v)).join(" ");
+  const every = Math.max(1, Math.ceil(60 / colW));
+  const hv = pts.find((p) => p.i === hover);
+  const windows = [
+    { range: firstRange, name: "First", className: "first" },
+    { range: latestRange, name: "Latest", className: "latest" },
+  ].flatMap(({ range, name, className }) => {
+    if (!range || !windowSize) return [];
+    const first = sessions.findIndex((s) => s.end_ms >= range[0] && s.start_ms <= range[1]);
+    const last = sessions.reduce((index, s, i) => s.end_ms >= range[0] && s.start_ms <= range[1] ? i : index, first);
+    return first < 0 ? [] : [{ first, last, name, className }];
+  });
+  let breakLabelEnd = pad.l;
   return (
-    <div ref={ref} style={{ position: "relative" }}>
-      <svg className="chart" width={w} height={height} onMouseLeave={() => setHover(null)}>
-        <g className="axis">
-          {ticks.map((v, i) => (
-            <g key={i}><line x1={pad.l} x2={w - pad.r} y1={sy(v)} y2={sy(v)} /><text x={pad.l - 8} y={sy(v) + 4} textAnchor="end">{metric === "accuracy" || metric === "completed" ? `${v.toFixed(0)}%` : `${v.toFixed(0)}`}</text></g>
-          ))}
-          {metric === "bias" && <line x1={pad.l} x2={w - pad.r} y1={sy(0)} y2={sy(0)} stroke="var(--line-2)" strokeDasharray="4 4" />}
-          <text x={pad.l - 8} y={pad.t - 4} textAnchor="end">{invert ? "↑ tighter" : metric === "bias" ? "late ↑" : "↑ better"}</text>
-          {metric === "bias" && <text x={pad.l - 8} y={height - pad.b + 12} textAnchor="end">early ↓</text>}
-        </g>
-        {sessions.map((s, i) =>
-          i > 0 && s.gap_days != null && s.gap_days >= 14 ? (
-            <g key={`gap${i}`}>
-              <line x1={sx(i) - colW / 2} x2={sx(i) - colW / 2} y1={pad.t} y2={height - pad.b} stroke="var(--pink)" strokeDasharray="3 4" opacity=".55" />
-              <text x={sx(i) - colW / 2 + 5} y={pad.t + 10} fill="var(--pink)" fontSize="11" opacity=".9">{s.gap_days >= 60 ? `${Math.round(s.gap_days / 30)} months off` : `${Math.round(s.gap_days / 7)} weeks off`}</text>
-            </g>
-          ) : null,
-        )}
-        {metric === "accuracy" && pts.map((p) => <line key={`r${p.i}`} x1={sx(p.i)} x2={sx(p.i)} y1={sy(p.s.accuracy_q25)} y2={sy(p.s.accuracy_q75)} stroke="var(--violet)" strokeWidth={Math.min(10, colW * 0.35)} strokeLinecap="round" opacity=".22" />)}
-        <path d={line} fill="none" stroke="var(--violet)" strokeWidth="2" />
-        {pts.map((p) => (
-          <circle key={p.i} cx={sx(p.i)} cy={sy(p.v)} r={hover === p.i ? 7 : 3 + Math.min(4, Math.sqrt(p.s.plays))} fill={hover === p.i ? "var(--pink)" : "var(--violet)"} stroke="var(--ink-1)" strokeWidth="2"
-            style={{ cursor: onOpen ? "pointer" : "default" }} onMouseEnter={() => setHover(p.i)} onClick={() => onOpen?.(p.s)} />
-        ))}
-        <g className="axis">
-          {sessions.map((s, i) => (i % every === 0 || i === n - 1 ? <text key={i} x={sx(i)} y={height - pad.b + 18} textAnchor="middle">{shortDate(s.start_ms)}</text> : null))}
-        </g>
-        {/* wide invisible hover targets per column */}
-        {pts.map((p) => <rect key={`h${p.i}`} x={sx(p.i) - colW / 2} y={pad.t} width={colW} height={height - pad.t - pad.b} fill="transparent" onMouseEnter={() => setHover(p.i)} onClick={() => onOpen?.(p.s)} style={{ cursor: onOpen ? "pointer" : "default" }} />)}
-      </svg>
-      {hv && (
-        <div className="tooltip" style={{ left: Math.min(w - 250, Math.max(0, sx(hv.i) - 110)), top: Math.max(0, sy(hv.v) - 108) }}>
-          <div><b style={{ fontWeight: 500 }}>{new Date(hv.s.start_ms).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric" })}</b></div>
-          <div className="mono" style={{ color: "var(--pink)" }}>{fmtVal(hv.v, metric)}{metric === "accuracy" ? " median" : ""}</div>
-          <div className="faint">{hv.s.plays} plays · {hv.s.completed} finished</div>
-          <div className="faint">Best: {hv.s.best_label} ({hv.s.best_accuracy.toFixed(1)}%)</div>
+    <div ref={ref} className="progress-chart-wrap">
+      {windows.length > 0 && (
+        <div className="progress-window-legend">
+          {windows.map((item) => <span key={item.name}><i className={"progress-window-swatch " + item.className} />{item.name} {windowSize}</span>)}
+          <span className="progress-note">Shading marks sittings containing those plays</span>
         </div>
       )}
+      <div className="progress-chart-wrap">
+        <svg className="chart" width={w} height={height} aria-label="Session history" onMouseLeave={() => setHover(null)}>
+          {windows.map(({ first, last, name, className }, lane) => (
+            <g key={name} className={"progress-window-range " + className}>
+              <rect x={pad.l + colW * first} y={pad.t} width={colW * (last - first + 1)} height={plotH} />
+              <line x1={pad.l + colW * first} x2={pad.l + colW * (last + 1)} y1={pad.t - 3 - lane * 4} y2={pad.t - 3 - lane * 4} />
+            </g>
+          ))}
+          <g className="axis">
+            {ticks.map((v, i) => (
+              <g key={i}>
+                <line className={metric === "bias" && i === 2 ? "progress-zero-line" : undefined} x1={pad.l} x2={w - pad.r} y1={sy(v)} y2={sy(v)} />
+                <text x={pad.l - 8} y={sy(v) + 4} textAnchor="end">{v.toFixed(0)}{metric === "accuracy" || metric === "completed" ? "%" : " ms"}</text>
+              </g>
+            ))}
+          </g>
+          {sessions.map((s, i) => {
+            if (i === 0 || s.gap_days == null || s.gap_days < 14) return null;
+            const x = sx(i) - colW / 2;
+            const label = Math.round(s.gap_days) + "d break";
+            const chipW = label.length * 6.4 + 12;
+            const chipX = Math.min(x + 3, w - pad.r - chipW);
+            const showChip = chipX >= breakLabelEnd + 3;
+            if (showChip) breakLabelEnd = chipX + chipW;
+            return (
+              <g key={s.start_ms}>
+                <title>{Math.round(s.gap_days)}-day break before {shortDate(s.start_ms)}</title>
+                <line className="progress-event-line" x1={x} x2={x} y1={pad.t} y2={pad.t + plotH} />
+                {showChip && <><rect className="progress-event-chip" x={chipX} y={2} width={chipW} height={17} rx={4} /><text className="progress-event-label" x={chipX + 6} y={14}>{label}</text></>}
+              </g>
+            );
+          })}
+          {metric === "accuracy" && pts.map((p) => <line key={p.i} x1={sx(p.i)} x2={sx(p.i)} y1={sy(p.s.accuracy_q25)} y2={sy(p.s.accuracy_q75)} stroke="var(--violet)" strokeWidth={Math.min(10, colW * 0.35)} strokeLinecap="round" opacity=".24" />)}
+          <path d={line} fill="none" stroke="var(--violet)" strokeWidth="2" />
+          {pts.map((p) => (
+            <g key={p.i} role={onOpen ? "button" : undefined} tabIndex={onOpen ? 0 : undefined}
+              aria-label={shortDate(p.s.start_ms) + " · " + fmtVal(p.v, metric) + " · " + p.s.plays + " plays"}
+              className="progress-plot-action"
+              onFocus={() => setHover(p.i)} onBlur={() => setHover(null)} onMouseEnter={() => setHover(p.i)}
+              onClick={() => onOpen?.(p.s)} onKeyDown={(e) => {
+                if (onOpen && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  onOpen(p.s);
+                }
+              }}>
+              <rect x={sx(p.i) - colW / 2} y={pad.t} width={colW} height={plotH} fill="transparent" />
+              <circle cx={sx(p.i)} cy={sy(p.v)} r={3 + Math.min(4, Math.sqrt(p.s.plays))} fill="var(--violet)" stroke={hover === p.i ? "var(--text)" : "var(--ink-1)"} strokeWidth="2" />
+            </g>
+          ))}
+          <g className="axis">
+            {sessions.map((s, i) => (i === n - 1 || (i % every === 0 && (i === 0 ? n > 1 && colW * (n - 1) >= 48 : n - 1 - i >= every)) ? (
+              <text key={i} x={sx(i)} y={height - 10} textAnchor="middle">{shortDate(s.start_ms)}</text>
+            ) : null))}
+          </g>
+        </svg>
+        {hv && (
+          <div className="tooltip" style={{ left: Math.max(0, Math.min(w - 230, sx(hv.i) - 100)), top: Math.max(0, sy(hv.v) - 100) }}>
+            <strong>{shortDate(hv.s.start_ms)}</strong>
+            <div className="mono">{fmtVal(hv.v, metric)}{metric === "accuracy" ? " median" : ""}</div>
+            <div className="faint">{hv.s.plays} plays · {hv.s.completed} finished</div>
+            <div className="faint">Best · {hv.s.best_label} ({hv.s.best_accuracy.toFixed(1)}%)</div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -227,10 +301,11 @@ export function SittingChart({
   onOpen?: (playId: number) => void;
 }) {
   const [ref, w] = useWidth(760);
-  if (runs.length === 0) return null;
+  if (runs.length === 0) return <div ref={ref} className="progress-chart-empty">No runs recorded.</div>;
 
-  const pad = { l: 48, r: 16, t: 24, b: 44 };
-  const plotW = Math.max(120, w - pad.l - pad.r);
+  const pad = { l: 48, r: 18, t: dividers.length ? 30 : 18, b: 52 };
+  const width = Math.max(w, pad.l + pad.r + runs.length * 112);
+  const plotW = width - pad.l - pad.r;
   const plotH = Math.max(80, height - pad.t - pad.b);
   const colW = plotW / runs.length;
   const barW = Math.min(58, Math.max(20, colW * 0.56));
@@ -243,6 +318,8 @@ export function SittingChart({
     return r.spread;
   };
   const vals = runs.map(valOf).filter((v): v is number => v != null && Number.isFinite(v));
+
+  if (vals.length === 0) return <div ref={ref} className="progress-chart-empty">No runs with this measure yet.</div>;
 
   let yMin = 0;
   let yMax = 100;
@@ -268,11 +345,9 @@ export function SittingChart({
     ? [yMin, -20, -10, 0, 10, yMax].filter((v, i, arr) => v >= yMin && v <= yMax && arr.indexOf(v) === i)
     : [yMin, Math.round((yMin + yMax) / 2), yMax];
 
-  const barColor = (r: SittingRun, v: number) => {
-    if (metric === "bias") return Math.abs(v) <= 12 ? "var(--j-great)" : Math.abs(v) <= 22 ? "var(--amber)" : "var(--pink)";
-    if (metric === "spread") return v <= 25 ? "var(--j-great)" : v <= 34 ? "var(--violet)" : "var(--amber)";
-    if (metric === "marv") return v >= 40 ? "var(--j-great)" : "var(--violet)";
-    return r.is_pb ? "var(--j-great)" : r.completed ? "var(--violet)" : "var(--amber)";
+  const barColor = (r: SittingRun, v: number | null) => {
+    if (!r.completed || (metric === "bias" && v != null && Math.abs(v) > 10)) return "var(--amber)";
+    return "var(--violet)";
   };
 
   const fmtDirect = (v: number) => {
@@ -282,16 +357,16 @@ export function SittingChart({
   };
 
   return (
-    <div ref={ref}>
-      <svg className="chart" width={w} height={height}>
+    <div ref={ref} className="progress-sitting-scroll">
+      <svg className="chart" style={{ width }} height={height} aria-label="Latest sitting runs">
         {metric === "bias" && (
           <rect
             x={pad.l}
             y={sy(Math.min(10, yMax))}
             width={plotW}
             height={Math.max(0, sy(Math.max(-10, yMin)) - sy(Math.min(10, yMax)))}
-            fill="var(--j-great)"
-            opacity={0.09}
+            fill="var(--green)"
+            opacity={0.12}
             rx={4}
           />
         )}
@@ -300,14 +375,12 @@ export function SittingChart({
             <g key={t}>
               <line
                 x1={pad.l}
-                x2={w - pad.r}
+                x2={width - pad.r}
                 y1={sy(t)}
                 y2={sy(t)}
-                stroke={metric === "bias" && t === 0 ? "var(--j-great)" : undefined}
-                strokeDasharray={metric === "bias" && t === 0 ? "4 3" : undefined}
-                opacity={metric === "bias" && t === 0 ? 0.75 : 0.45}
+                className={metric === "bias" && t === 0 ? "progress-zero-line" : undefined}
               />
-              <text x={pad.l - 7} y={sy(t) + 3.5} textAnchor="end" fill={metric === "bias" && t === 0 ? "var(--j-great)" : undefined}>
+              <text x={pad.l - 7} y={sy(t) + 3.5} textAnchor="end">
                 {metric === "bias" ? `${t > 0 ? "+" : ""}${t}` : metric === "spread" ? `${t}ms` : `${t}%`}
               </text>
             </g>
@@ -316,55 +389,72 @@ export function SittingChart({
 
         {dividers.map((d, idx) => {
           const x = pad.l + d.before_index * colW;
+          const limit = dividers[idx + 1] ? pad.l + dividers[idx + 1].before_index * colW - x - 5 : width - x - 4;
+          const maxChars = Math.max(0, Math.floor((limit - 12) / 6.4));
+          const label = d.label.length > maxChars ? d.label.slice(0, Math.max(0, maxChars - 1)) + "…" : d.label;
           return (
             <g key={idx}>
-              <line x1={x} x2={x} y1={pad.t - 8} y2={pad.t + plotH} stroke="var(--pink)" strokeWidth={1.3} strokeDasharray="3 3" opacity={0.85} />
-              <text x={x + 5} y={pad.t - 10} fill="var(--pink)" fontSize={10.5} fontWeight={600}>
-                {d.label}
-              </text>
+              <title>{d.label}</title>
+              <line className="progress-event-line" x1={x} x2={x} y1={pad.t - 6} y2={pad.t + plotH} />
+              {maxChars > 4 && (
+                <>
+                  <rect className="progress-event-chip" x={x + 3} y={3} width={label.length * 6.4 + 12} height={18} rx={4} />
+                  <text className="progress-event-label" x={x + 9} y={16}>{label}</text>
+                </>
+              )}
             </g>
           );
         })}
 
         {runs.map((r, i) => {
-          const v = valOf(r);
-          if (v == null || !Number.isFinite(v)) return null;
+          const raw = valOf(r);
+          const v = raw != null && Number.isFinite(raw) ? raw : null;
           const x = cx(i);
-          const yv = sy(v);
+          const yv = v == null ? y0 : sy(v);
           const top = Math.min(y0, yv);
           const h = Math.max(4, Math.abs(yv - y0));
           const col = barColor(r, v);
-          const labelY = metric === "bias" && v < 0 ? Math.min(pad.t + plotH - 2, top + h + 13) : Math.max(pad.t + 10, top - 6);
+          const labelY = metric === "bias" && v != null && v < 0 ? Math.min(pad.t + plotH - 2, top + h + 13) : Math.max(pad.t + 10, top - 6);
           const subTag = [
-            r.scroll_speed != null ? `spd ${(r.scroll_speed / 10).toFixed(1)}` : null,
-            r.is_pb ? "PB" : !r.completed ? "fail" : null,
+            r.scroll_speed != null ? "Scroll " + (r.scroll_speed / 10).toFixed(1) : null,
+            r.is_pb ? "PB" : !r.completed ? "Fail" : null,
           ]
             .filter(Boolean)
             .join(" · ");
           return (
             <g
               key={r.play_id}
-              style={{ cursor: onOpen ? "pointer" : "default" }}
+              className="progress-plot-action"
+              role={onOpen ? "button" : undefined}
+              tabIndex={onOpen ? 0 : undefined}
+              aria-label={r.short_label + " · " + r.chart_label + (subTag ? " · " + subTag : "")}
               onClick={() => onOpen?.(r.play_id)}
+              onKeyDown={(e) => {
+                if (onOpen && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  onOpen(r.play_id);
+                }
+              }}
             >
               <title>{`${r.chart_label}\nAcc: ${r.accuracy.toFixed(2)}%${r.marv_pct != null ? ` · Marv: ${r.marv_pct.toFixed(1)}%` : ""}${r.bias != null ? ` · Bias: ${r.bias >= 0 ? "+" : ""}${r.bias.toFixed(1)} ms` : ""}${r.spread != null ? ` · MAD: ${r.spread.toFixed(1)} ms` : ""}${r.scroll_speed != null ? ` · Scroll ${(r.scroll_speed / 10).toFixed(1)}` : ""}`}</title>
-              <rect x={x - barW / 2} y={top} width={barW} height={h} rx={4} fill={col} opacity={0.86} />
+              <rect x={x - colW / 2} y={pad.t} width={colW} height={plotH + pad.b} fill="transparent" />
+              {v != null && <rect className="progress-run-bar" x={x - barW / 2} y={top} width={barW} height={h} rx={3} fill={col} />}
               <text
                 x={x}
                 y={labelY}
                 textAnchor="middle"
-                fill={metric === "bias" && Math.abs(v) <= 12 ? "var(--j-great)" : "var(--text)"}
+                fill="var(--text)"
                 fontSize={11}
                 fontWeight={600}
                 fontFamily="var(--mono)"
               >
-                {fmtDirect(v)}
+                {v == null ? "—" : fmtDirect(v)}
               </text>
-              <text x={x} y={height - 20} textAnchor="middle" fill="var(--text)" fontSize={10.5} fontWeight={r.is_pb ? 600 : 400}>
-                {r.short_label}
+              <text x={x} y={height - 20} textAnchor="middle" fill="var(--text)" fontSize={11} fontWeight={r.is_pb ? 600 : 400}>
+                {r.short_label.length > 16 ? r.short_label.slice(0, 15) + "…" : r.short_label}
               </text>
               {subTag && (
-                <text x={x} y={height - 6} textAnchor="middle" fill={r.is_pb ? "var(--j-great)" : "var(--text-3)"} fontSize={9.5} fontFamily="var(--mono)">
+                <text x={x} y={height - 6} textAnchor="middle" fill={r.is_pb ? "var(--green)" : "var(--text-3)"} fontSize={11} fontFamily="var(--mono)">
                   {subTag}
                 </text>
               )}
@@ -420,13 +510,13 @@ export function ScrollSpeedProfileChart({ bands, height = 165 }: { bands: Scroll
           return (
             <g key={b.band}>
               <rect x={x - barW / 2} y={top} width={barW} height={h} rx={4} fill={col} opacity={b.is_current ? 0.95 : 0.72} stroke={b.is_current ? "var(--text)" : "none"} strokeWidth={1.2} />
-              <text x={x} y={labelY} textAnchor="middle" fill="var(--text)" fontSize={10.5} fontWeight={600} fontFamily="var(--mono)">
+              <text x={x} y={labelY} textAnchor="middle" fill="var(--text)" fontSize={11} fontWeight={600} fontFamily="var(--mono)">
                 {b.median_bias_ms > 0 ? "+" : ""}{b.median_bias_ms.toFixed(1)}
               </text>
-              <text x={x} y={height - 16} textAnchor="middle" fill={b.is_current ? "var(--pink)" : "var(--text)"} fontSize={10} fontWeight={b.is_current ? 600 : 400}>
+              <text x={x} y={height - 16} textAnchor="middle" fill={b.is_current ? "var(--pink)" : "var(--text)"} fontSize={11} fontWeight={b.is_current ? 600 : 400}>
                 {b.band}
               </text>
-              <text x={x} y={height - 4} textAnchor="middle" fill="var(--text-3)" fontSize={9.5} fontFamily="var(--mono)">
+              <text x={x} y={height - 4} textAnchor="middle" fill="var(--text-3)" fontSize={11} fontFamily="var(--mono)">
                 {b.n_plays}p{b.is_current ? " · now" : ""}
               </text>
             </g>

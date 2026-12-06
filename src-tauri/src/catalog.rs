@@ -186,7 +186,6 @@ fn read_quaver_db_maps(quaver_dir: &Path) -> Vec<DiscoveredChart> {
         sel("MapSetId"),
         sel("Title"),
         sel("Creator"),
-        sel("Mode"),
         sel("BackgroundPath"),
     ];
     for (_, rc) in &rate_cols {
@@ -207,17 +206,16 @@ fn read_quaver_db_maps(quaver_dir: &Path) -> Vec<DiscoveredChart> {
         let mapset_id: Option<i64> = r.get::<_, Option<i64>>(4).ok().flatten().filter(|&v| v > 0);
         let title: String = r.get::<_, Option<String>>(5)?.unwrap_or_default();
         let creator: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
-        let mode: Option<i64> = r.get::<_, Option<i64>>(7).ok().flatten();
-        let bg_rel: Option<String> = r.get::<_, Option<String>>(8).ok().flatten();
+        let bg_rel: Option<String> = r.get::<_, Option<String>>(7).ok().flatten();
         let mut diffs = Vec::new();
         for (idx, &(rate, _)) in rate_cols.iter().enumerate() {
-            if let Ok(Some(d)) = r.get::<_, Option<f64>>(9 + idx) {
+            if let Ok(Some(d)) = r.get::<_, Option<f64>>(8 + idx) {
                 if d.is_finite() && d > 0.0 {
                     diffs.push((rate, d));
                 }
             }
         }
-        Ok((md5, dir, rel, map_id, mapset_id, title, creator, mode, bg_rel, diffs))
+        Ok((md5, dir, rel, map_id, mapset_id, title, creator, bg_rel, diffs))
     }) else {
         return Vec::new();
     };
@@ -232,13 +230,7 @@ fn read_quaver_db_maps(quaver_dir: &Path) -> Vec<DiscoveredChart> {
     };
 
     for row in rows.flatten() {
-        let (md5, dir, rel, map_id, mapset_id, title, creator, mode, bg_rel, diffs) = row;
-        if let Some(m) = mode {
-            // Quaver GameMode: 1 = Keys4, 2 = Keys7. Skip unknown modes if specified.
-            if m != 0 && m != 1 && m != 2 {
-                continue;
-            }
-        }
+        let (md5, dir, rel, map_id, mapset_id, title, creator, bg_rel, diffs) = row;
         if is_practice_meta(&creator, &title, map_id, mapset_id) {
             continue;
         }
@@ -446,9 +438,6 @@ where
                         let parsed = (|| -> Option<ProfiledRow> {
                             let bytes = std::fs::read(&disc.qua_path).ok()?;
                             let chart = quaver::parse_chart(&bytes).ok()?;
-                            if chart.key_count != 4 && chart.key_count != 7 {
-                                return None;
-                            }
                             if is_practice_chart(&chart) {
                                 return None;
                             }
@@ -721,10 +710,12 @@ mod tests {
         let dir_c = songs.join("set_c");
         std::fs::create_dir_all(&dir_c).unwrap();
         let path_c = dir_c.join("gamma.qua");
-        std::fs::write(&path_c, sample_qua("Gamma New", "MapperC", "Keys4", 90)).unwrap();
+        std::fs::write(&path_c, sample_qua("Gamma New", "MapperC", "Keys10", 90)).unwrap();
         let r3 = sync_catalog(&conn, &root, |_, _| {}).unwrap();
         assert_eq!(r3.newly_indexed, 1);
         assert_eq!(r3.total, 3);
+        let keys: i64 = conn.query_row("SELECT key_count FROM chart_catalog WHERE title = 'Gamma New'", [], |r| r.get(0)).unwrap();
+        assert_eq!(keys, 10);
 
         // 4. Deleting a chart prunes it from chart_catalog.
         std::fs::remove_file(&path_c).unwrap();

@@ -84,7 +84,7 @@ export function Calibration() {
         </div>
         <div className="page-header-actions">
           <span className="faint xs">Active profile:</span>
-          <button type="button" className="btn small" onClick={() => nav.go("devices", undefined, "profiles")}>
+          <button type="button" className="btn small" onClick={() => nav.goGames("profiles")}>
             {active ? active.name : "Set up profile"}
           </button>
         </div>
@@ -664,7 +664,7 @@ function TapTest({
         // Pure audio center prompt
         if (!visual) {
           g.fillStyle = "rgba(238, 234, 243, 0.72)";
-          g.font = "600 13px 'Outfit', system-ui, sans-serif";
+          g.font = '600 13px "Geist Variable", "Geist", system-ui, sans-serif';
           g.textAlign = "center";
           const phaseLabel =
             next <= warmup

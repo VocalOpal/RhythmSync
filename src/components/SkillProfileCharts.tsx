@@ -214,96 +214,59 @@ export function SkillFrontierBars({
   weakestSkill?: string | null;
   strongestSkill?: string | null;
 }) {
-  if (skills.length === 0) return null;
-  const maxNps = Math.max(
+  if (skills.length === 0) return <p className="progress-note">No skillsets have enough data to plot yet.</p>;
+  const maxNps = Math.ceil(Math.max(
     6,
     ...skills.map((s) => Math.max(s.ceiling_nps, Math.exp(s.mu + s.sigma), s.frontier_nps)),
-  ) * 1.08;
-  const pct = (v: number) => `${Math.max(0, Math.min(100, (v / maxNps) * 100))}%`;
+  ) / 4) * 4;
+  const pct = (v: number) => Math.max(0, Math.min(100, v / maxNps * 100)) + "%";
+  const ranked = [...skills].sort((a, b) => {
+    if (a.skill === weakestSkill) return -1;
+    if (b.skill === weakestSkill) return 1;
+    return b.frontier_nps - a.frontier_nps;
+  });
 
   return (
-    <div className="stack" style={{ gap: 10 }}>
-      {skills.map((s) => {
-        const loNps = Math.exp(s.mu - s.sigma);
-        const hiNps = Math.exp(s.mu + s.sigma);
-        const isWeak = weakestSkill === s.skill;
-        const isStrong = strongestSkill === s.skill;
+    <div className="progress-frontier">
+      <div className="progress-frontier-axis mono" aria-hidden="true">
+        {[0, 1, 2, 3, 4].map((i) => <span key={i} style={{ left: i * 25 + "%" }}>{maxNps * i / 4}{i === 4 ? " nps" : ""}</span>)}
+      </div>
+      {ranked.map((s) => {
+        const lo = Math.exp(s.mu - s.sigma);
+        const hi = Math.exp(s.mu + s.sigma);
+        const focus = weakestSkill === s.skill;
         const lowData = s.n_obs < 3;
         return (
-          <div key={s.skill} className="frontier-row">
-            <div className="row small" style={{ justifyContent: "space-between", marginBottom: 4, gap: 8 }}>
-              <div className="row" style={{ gap: 8 }}>
-                <span style={{ fontWeight: 550 }}>{s.label}</span>
-                {isWeak && !lowData && <span className="xs" style={{ color: "var(--pink)", fontWeight: 550 }}>Priority focus</span>}
-                {isStrong && !lowData && <span className="xs" style={{ color: "var(--green)", fontWeight: 550 }}>Strongest</span>}
-                {lowData && <span className="faint xs">low sample</span>}
+          <div key={s.skill} className={"progress-frontier-row" + (focus ? " focus" : "")}>
+            <div className="progress-frontier-meta">
+              <div>
+                <strong>{s.label}</strong>
+                {focus && <span className="progress-note"> · Focus</span>}
+                {lowData && <span className="progress-note"> · Low sample</span>}
+                {!focus && !lowData && strongestSkill === s.skill && <span className="progress-note"> · Strongest</span>}
               </div>
-              <div className="mono xs" style={{ color: "var(--text-2)" }}>
-                <span>{s.frontier_nps.toFixed(1)} nps</span>
-                {s.ceiling_nps > s.frontier_nps + 0.3 && (
-                  <span className="faint"> · peak {s.ceiling_nps.toFixed(1)}</span>
-                )}
-                <span className="faint"> · n={s.n_obs}</span>
+              <div className="mono">
+                <strong>{s.frontier_nps.toFixed(1)} nps</strong>
+                <span className="progress-note"> · Ceiling {s.ceiling_nps.toFixed(1)} · {s.n_obs} plays</span>
               </div>
             </div>
             <div
-              style={{
-                position: "relative",
-                height: 8,
-                borderRadius: 4,
-                background: "var(--ink-1)",
-                border: "1px solid var(--line)",
-              }}
-              title={`${s.label}: Frontier ${s.frontier_nps.toFixed(1)} nps (model spread ${loNps.toFixed(1)}–${hiNps.toFixed(1)} nps), Ceiling ${s.ceiling_nps.toFixed(1)} nps · ${s.n_obs} plays`}
+              className="progress-frontier-track"
+              role="img"
+              aria-label={s.label + " · Frontier " + s.frontier_nps.toFixed(1) + " nps · Model spread " + lo.toFixed(1) + "–" + hi.toFixed(1) + " nps · Ceiling " + s.ceiling_nps.toFixed(1) + " nps"}
+              title={"Model spread " + lo.toFixed(1) + "–" + hi.toFixed(1) + " nps"}
             >
-              {/* Frontier fill */}
-              <div
-                style={{
-                  position: "absolute",
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: pct(s.frontier_nps),
-                  borderRadius: 3,
-                  background: isWeak ? "var(--pink)" : isStrong ? "var(--green)" : "var(--violet)",
-                  opacity: lowData ? 0.45 : 0.8,
-                }}
-              />
-              {/* Model spread whisker exp(μ ± σ) */}
-              <div
-                style={{
-                  position: "absolute",
-                  left: pct(loNps),
-                  width: `calc(${pct(hiNps)} - ${pct(loNps)})`,
-                  top: 2.5,
-                  height: 2,
-                  background: "rgba(238,234,243,0.78)",
-                }}
-              />
-              {/* Ceiling diamond marker */}
-              {s.ceiling_nps > 0.3 && (
-                <div
-                  style={{
-                    position: "absolute",
-                    left: pct(s.ceiling_nps),
-                    top: 0.5,
-                    width: 5.5,
-                    height: 5.5,
-                    marginLeft: -2.75,
-                    transform: "rotate(45deg)",
-                    background: "var(--text)",
-                    border: "1px solid var(--ink-0)",
-                  }}
-                />
-              )}
+              <div className={"progress-frontier-fill" + (lowData ? " low" : "")} style={{ width: pct(s.frontier_nps) }} />
+              <div className="progress-frontier-whisker" style={{ left: pct(lo), width: "calc(" + pct(hi) + " - " + pct(lo) + ")" }} />
+              {s.ceiling_nps > 0.3 && <div className="progress-frontier-ceiling" style={{ left: pct(s.ceiling_nps) }} />}
             </div>
           </div>
         );
       })}
-      <div className="legend xs" style={{ marginTop: 4 }}>
-        <span><i style={{ background: "var(--violet)" }} />Current frontier (μ)</span>
-        <span><i style={{ background: "rgba(238,234,243,0.78)" }} />Model spread (±σ)</span>
-        <span>◆ Demonstrated ceiling</span>
+      <div className="progress-legend">
+        <span><i className="progress-window-swatch latest" />Frontier</span>
+        <span><i className="progress-frontier-whisker-key" />Model spread (±1σ)</span>
+        <span><i className="progress-frontier-ceiling-key" />Demonstrated ceiling</span>
       </div>
     </div>
   );
@@ -317,7 +280,7 @@ export function StaminaCurveChart({ curve, height = 180 }: { curve: StaminaCurve
   const valid = curve.points.filter((p) => p.sustained_nps > 0);
   if (valid.length < 2) {
     return (
-      <div ref={ref} className="faint small" style={{ height, display: "grid", placeItems: "center" }}>
+      <div ref={ref} className="progress-chart-empty">
         Play a few full songs of varying lengths to map your stamina curve.
       </div>
     );
@@ -343,7 +306,7 @@ export function StaminaCurveChart({ curve, height = 180 }: { curve: StaminaCurve
 
   return (
     <div ref={ref}>
-      <svg className="chart" width={w} height={height}>
+      <svg className="chart" width={w} height={height} role="img" aria-label="Stamina by song duration">
         <g className="axis">
           {[0, maxY / 2, maxY].map((v, i) => (
             <g key={i}>
@@ -358,7 +321,7 @@ export function StaminaCurveChart({ curve, height = 180 }: { curve: StaminaCurve
           ))}
         </g>
 
-        <polyline points={fitPts} fill="none" stroke="var(--pink)" strokeWidth={1.6} strokeDasharray="4 3" opacity={0.8} />
+        <polyline points={fitPts} fill="none" stroke="var(--text-3)" strokeWidth={1.6} strokeDasharray="4 3" opacity={0.8} />
         <polyline
           points={valid.map((p) => `${sx(p.window_secs)},${sy(p.sustained_nps)}`).join(" ")}
           fill="none"
@@ -370,7 +333,7 @@ export function StaminaCurveChart({ curve, height = 180 }: { curve: StaminaCurve
             <circle cx={sx(p.window_secs)} cy={sy(p.sustained_nps)} r={4} fill="var(--violet)" stroke="var(--ink-1)" strokeWidth={1.5}>
               <title>{`${p.window_secs}s window: ${p.sustained_nps.toFixed(1)} nps sustained (${p.n_supporting} plays)`}</title>
             </circle>
-            <text x={sx(p.window_secs)} y={sy(p.sustained_nps) - 8} textAnchor="middle" fill="var(--text)" fontSize="10" fontFamily="var(--mono)">
+            <text x={sx(p.window_secs)} y={sy(p.sustained_nps) - 8} textAnchor="middle" fill="var(--text)" fontSize="11" fontFamily="var(--mono)">
               {p.sustained_nps.toFixed(1)}
             </text>
           </g>
@@ -387,7 +350,7 @@ export function SpreadDensityChart({ curve, height = 180 }: { curve: SpreadCurve
   const [ref, w] = useWidth(460);
   if (curve.points.length < 2) {
     return (
-      <div ref={ref} className="faint small" style={{ height, display: "grid", placeItems: "center" }}>
+      <div ref={ref} className="progress-chart-empty">
         Not enough plays across densities to fit a continuous spread curve yet.
       </div>
     );
@@ -415,7 +378,7 @@ export function SpreadDensityChart({ curve, height = 180 }: { curve: SpreadCurve
 
   return (
     <div ref={ref}>
-      <svg className="chart" width={w} height={height}>
+      <svg className="chart" width={w} height={height} role="img" aria-label="Timing spread by note density">
         <g className="axis">
           {[0, Math.round(maxY / 2), Math.round(maxY)].map((v) => (
             <g key={v}>
@@ -429,9 +392,9 @@ export function SpreadDensityChart({ curve, height = 180 }: { curve: SpreadCurve
         </g>
 
         {20 < maxY && (
-          <line x1={pad.l} x2={w - pad.r} y1={sy(20)} y2={sy(20)} stroke="var(--green)" strokeDasharray="3 3" opacity={0.45} />
+          <line x1={pad.l} x2={w - pad.r} y1={sy(20)} y2={sy(20)} stroke="var(--text-3)" strokeDasharray="3 3" />
         )}
-        {hasFit && <polyline points={curvePts} fill="none" stroke="var(--pink)" strokeWidth={1.8} opacity={0.85} />}
+        {hasFit && <polyline points={curvePts} fill="none" stroke="var(--text-3)" strokeWidth={1.6} strokeDasharray="4 3" />}
         {curve.points.map((p, i) => (
           <circle key={i} cx={sx(p.nps)} cy={sy(p.mad_ms)} r={3.5} fill="var(--violet)" opacity={0.8}>
             <title>{`${p.nps.toFixed(1)} nps → ${p.mad_ms.toFixed(1)} ms spread`}</title>

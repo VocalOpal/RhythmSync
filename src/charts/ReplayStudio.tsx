@@ -4,9 +4,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ErrorHistogram } from "./charts";
 import type { TimelineFilter } from "./Timeline";
 import { ILoop, IPause, IPlay, ISkipBack, ISkipFwd, IZoomIn, IZoomOut } from "../components/Icons";
-import { JUDGEMENT_LABEL, type AnalysedEvent, type SectionStats } from "../lib/api";
+import { type AnalysedEvent, type GameId, type SectionStats } from "../lib/api";
 import { computeRangeStats } from "../lib/coach";
-import { fmtMs, fmtNum, fmtTime } from "../lib/format";
+import { fmtMs, fmtNum, fmtTime, judgementLabel } from "../lib/format";
 
 const J_COL: Record<string, string> = {
   marv: "#f1ecfb",
@@ -33,6 +33,7 @@ export interface StudioSelection {
 }
 
 export interface ReplayStudioProps {
+  game?: GameId | null;
   events: AnalysedEvent[];
   sections: SectionStats[];
   patternRules: { bit: number; key: string; label: string; rule: string; tier?: "core" | "advanced"; category?: string }[];
@@ -54,6 +55,7 @@ export interface ReplayStudioProps {
 }
 
 export function ReplayStudio({
+  game,
   events,
   sections,
   patternRules,
@@ -448,6 +450,7 @@ export function ReplayStudio({
           </div>
 
           <MultiTrackCanvas
+            game={game}
             events={events}
             sections={sections}
             coreRules={coreRules}
@@ -775,7 +778,7 @@ export function ReplayStudio({
               <div className="kv-row"><span className="kv-label">Type</span><span className="kv-val">{selectedEvent.kind === "release" ? "LN release" : "Note head"}</span></div>
               <div className="kv-row">
                 <span className="kv-label">Judgement</span>
-                <span className="kv-val" style={{ color: J_COL[selectedEvent.judgement] }}>{JUDGEMENT_LABEL[selectedEvent.judgement]}</span>
+                <span className="kv-val" style={{ color: J_COL[selectedEvent.judgement] }}>{judgementLabel(selectedEvent.judgement, game)}</span>
               </div>
               <div className="kv-row">
                 <span className="kv-label">Hit error</span>
@@ -843,6 +846,7 @@ export function ReplayStudio({
    Tracks: Ruler + Density + Hit Error (with drift line) + Misses + Patterns
    ========================================================================== */
 const MultiTrackCanvas = memo(function MultiTrackCanvas({
+  game,
   events,
   sections,
   coreRules,
@@ -859,6 +863,7 @@ const MultiTrackCanvas = memo(function MultiTrackCanvas({
   onSelectEvent,
   onWheelZoom,
 }: {
+  game?: GameId | null;
   events: AnalysedEvent[];
   sections: SectionStats[];
   coreRules: { bit: number; key: string; label: string }[];
@@ -958,7 +963,7 @@ const MultiTrackCanvas = memo(function MultiTrackCanvas({
       ["Misses", missTop, missH],
       ["Patterns", patTop, patH],
     ];
-    g.font = "11px Outfit Variable, system-ui, sans-serif";
+    g.font = '11px "Geist Variable", "Geist", system-ui, sans-serif';
     g.textAlign = "right";
     for (const [label, top, h] of tracks) {
       g.fillStyle = "#9289a1";
@@ -972,7 +977,7 @@ const MultiTrackCanvas = memo(function MultiTrackCanvas({
 
     // Time ruler ticks
     g.fillStyle = "#9289a1";
-    g.font = "10.5px JetBrains Mono Variable, monospace";
+    g.font = '10.5px "Geist Mono Variable", "Geist Mono", ui-monospace, monospace';
     g.textAlign = "center";
     const tickCount = Math.max(4, Math.min(12, Math.floor(plotW / 90)));
     for (let i = 0; i <= tickCount; i++) {
@@ -1164,7 +1169,7 @@ const MultiTrackCanvas = memo(function MultiTrackCanvas({
 
     // Right-side axis scale hints inside error track
     g.fillStyle = "#9289a1";
-    g.font = "10px JetBrains Mono Variable, monospace";
+    g.font = '10px "Geist Mono Variable", "Geist Mono", ui-monospace, monospace';
     g.textAlign = "left";
     g.fillText(`+${Math.round(span)}`, padL + 4, errTop + 10);
     g.fillText("0", padL + 4, sy(0) - 3);
@@ -1291,7 +1296,7 @@ const MultiTrackCanvas = memo(function MultiTrackCanvas({
             {hv.kind === "release" ? "LN Release" : "Note"} · Lane {hv.lane} · {fmtPreciseTime(hv.target_ms, rate)}
           </div>
           <div className="mono" style={{ color: J_COL[hv.judgement] }}>
-            {JUDGEMENT_LABEL[hv.judgement]}{" "}
+            {judgementLabel(hv.judgement, game)}{" "}
             {hv.hit_error_ms != null && hv.judgement !== "miss" ? fmtMs(hv.hit_error_ms) : (hv.miss_kind ?? "").replace(/_/g, " ")}
           </div>
         </div>
@@ -1627,7 +1632,7 @@ export function CompactReplayStrip({
 
     // Time ticks
     g.fillStyle = "#9289a1";
-    g.font = "10px JetBrains Mono Variable, monospace";
+    g.font = '10px "Geist Mono Variable", "Geist Mono", ui-monospace, monospace';
     g.textAlign = "center";
     for (let i = 0; i <= 5; i++) {
       const ms = t0 + (span * i) / 5;

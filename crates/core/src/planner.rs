@@ -525,6 +525,12 @@ fn weakness_focus(ctx: &Ctx, p: &ChartProfile) -> (f64, String) {
         match w.key.as_str() {
             "hand:left" => f += ((p.left_hand_load - 0.5) * 3.0).max(0.0),
             "hand:right" => f += ((p.right_hand_load - 0.5) * 3.0).max(0.0),
+            "hand:center" if p.key_count % 2 == 1 => {
+                let width = usize::from(p.key_count);
+                if let Some(&load) = p.lane_load.get(width / 2) {
+                    f += ((load - 1.0 / width as f64) * 3.0).max(0.0);
+                }
+            }
             _ => {}
         }
         let f = f * (0.5 + 0.5 * sev);
@@ -1825,6 +1831,32 @@ mod tests {
             let c = lib2.iter().find(|c| c.md5 == it.md5).unwrap();
             assert!(c.profile.left_hand_load > 0.6, "{} is not left-heavy", c.title);
         }
+    }
+
+    #[test]
+    fn center_lane_weakness_prefers_center_heavy_odd_mode_charts() {
+        let m = model();
+        let cfg = cfg();
+        let ctx = Ctx {
+            model: &m, cfg: &cfg, target: 96.0, u: 4.0, push_p: 0.4, tired: false,
+            focus: vec![WeaknessSignal {
+                key: "hand:center".into(), label: "Center lane timing".into(),
+                skill: None, pattern_key: None, lane: None, severity: 1.0,
+            }],
+        };
+        let mut p = library(&m).remove(0).profile;
+        for keys in [5, 7, 9] {
+            p.key_count = keys;
+            p.lane_load = vec![1.0 / f64::from(keys); usize::from(keys)];
+            assert_eq!(weakness_focus(&ctx, &p).0, 0.0);
+            p.lane_load.fill(0.0);
+            p.lane_load[usize::from(keys / 2)] = 1.0;
+            let (score, label) = weakness_focus(&ctx, &p);
+            assert!(score > 2.0);
+            assert_eq!(label, "Center lane timing");
+        }
+        p.key_count = 8;
+        assert_eq!(weakness_focus(&ctx, &p).0, 0.0);
     }
 
     #[test]

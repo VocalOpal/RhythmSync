@@ -100,15 +100,49 @@ pub fn watch_quaver_dir(app: &tauri::AppHandle, quaver_dir: &Path) {
 // ---------------------------------------------------------------------------
 
 static OSU_WATCHER: OnceLock<Mutex<Option<(Vec<PathBuf>, RecommendedWatcher)>>> = OnceLock::new();
-static OSU_PENDING_PATHS: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+static OSU_PENDING_PATHS: OnceLock<Mutex<OsuQueue>> = OnceLock::new();
 /// Cap on queued paths between polls (a skin or beatmap-pack import can touch thousands of files).
 const MAX_PENDING_OSU_PATHS: usize = 20_000;
 
-/// Take the osu! files changed since the last call.
-pub fn take_osu_pending() -> Vec<PathBuf> {
+#[derive(Default)]
+struct OsuQueue {
+    paths: std::collections::HashSet<PathBuf>,
+    needs_full_sync: bool,
+}
+
+impl OsuQueue {
+    fn push(&mut self, path: PathBuf) {
+        if self.needs_full_sync {
+            return;
+        }
+        if self.paths.len() == MAX_PENDING_OSU_PATHS && !self.paths.contains(&path) {
+            self.paths.clear();
+            self.needs_full_sync = true;
+        } else {
+            self.paths.insert(path);
+        }
+    }
+
+    fn take(&mut self) -> OsuPending {
+        let queue = std::mem::take(self);
+        if queue.needs_full_sync {
+            OsuPending::FullSync
+        } else {
+            OsuPending::Paths(queue.paths.into_iter().collect())
+        }
+    }
+}
+
+pub enum OsuPending {
+    Paths(Vec<PathBuf>),
+    FullSync,
+}
+
+/// Take the changed paths or request a full sync if the queue overflowed.
+pub fn take_osu_pending() -> OsuPending {
     let slot = OSU_PENDING_PATHS.get_or_init(|| Mutex::new(Default::default()));
     let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
-    g.drain().collect()
+    g.take()
 }
 
 /// Watch osu!lazer's `files/` store and osu!stable's `Data/r`, `Replays` and `Songs` folders.
@@ -159,10 +193,7 @@ pub fn watch_osu_dirs(app: &tauri::AppHandle, lazer: Option<&Path>, stable: Opti
             let slot = OSU_PENDING_PATHS.get_or_init(|| Mutex::new(Default::default()));
             let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
             for p in relevant {
-                if g.len() >= MAX_PENDING_OSU_PATHS {
-                    break;
-                }
-                g.insert(p);
+                g.push(p);
             }
         }
         trigger_debounced(&app_handle, &pending, "osu-files-changed", 1200);
@@ -177,5 +208,23 @@ pub fn watch_osu_dirs(app: &tauri::AppHandle, lazer: Option<&Path>, stable: Opti
     }
     if watched_any {
         *guard = Some((key, watcher));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osu_queue_requests_one_full_sync_after_overflow() {
+        let mut queue = OsuQueue::default();
+        for i in 0..MAX_PENDING_OSU_PATHS {
+            queue.push(PathBuf::from(i.to_string()));
+        }
+        queue.push(PathBuf::from("0"));
+        assert!(!queue.needs_full_sync);
+        queue.push(PathBuf::from("overflow.osr"));
+        assert!(matches!(queue.take(), OsuPending::FullSync));
+        assert!(matches!(queue.take(), OsuPending::Paths(paths) if paths.is_empty()));
     }
 }

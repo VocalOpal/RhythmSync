@@ -3,12 +3,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Logo } from "./components/Art";
 import { CommandPalette } from "./components/CommandPalette";
+import { HelpDialog, TourCard } from "./components/Help";
 import {
   IAnalysis,
-  IChevron,
   IClose,
-  IGamepad,
   IHome,
+  ILab,
   ILibrary,
   IMax,
   IMin,
@@ -18,16 +18,15 @@ import {
   ITarget,
   ITraining,
 } from "./components/Icons";
-import { HelpDialog, TourCard } from "./components/Help";
 import { StudioArcade } from "./components/StudioArcade";
 import {
   DEFAULT_VIEW,
   INITIAL_LIBRARY_STATE,
   NavCtx,
-  OverflowMenu,
   PAGE_LABELS,
   PAGE_SUBVIEWS,
   type AnyView,
+  type DevicesView,
   type LibraryViewState,
   type Nav,
   type Page,
@@ -39,55 +38,43 @@ import { GAME_LABEL } from "./lib/format";
 import { markTourDone, TOUR_STEPS, tourDone } from "./lib/help";
 import { RELEASES_LATEST_URL, useAppUpdater } from "./lib/updater";
 import { Calibration } from "./pages/Calibration";
-import { Devices } from "./pages/Devices";
 import { Home } from "./pages/Home";
 import { Library } from "./pages/Library";
 import { Progress } from "./pages/Progress";
+import { ResearchLab } from "./pages/ResearchLab";
 import { Session } from "./pages/Session";
 import { SettingsPage } from "./pages/Settings";
 import { Training } from "./pages/Training";
 
-interface NavGroup {
+interface NavItem {
+  page: Page;
   label: string;
-  items: { page: Page; label: string; icon: typeof IHome; shortcutIndex: number }[];
+  icon: typeof IHome;
+  shortcutIndex: number;
 }
 
-const NAV_GROUPS: NavGroup[] = [
-  {
-    label: "Review",
-    items: [
-      { page: "home", label: "Home", icon: IHome, shortcutIndex: 0 },
-      { page: "library", label: "Library", icon: ILibrary, shortcutIndex: 1 },
-      { page: "session", label: "Analysis", icon: IAnalysis, shortcutIndex: 2 },
-    ],
-  },
-  {
-    label: "Practice",
-    items: [
-      { page: "training", label: "Training", icon: ITraining, shortcutIndex: 3 },
-      { page: "progress", label: "Progress", icon: IProgress, shortcutIndex: 4 },
-    ],
-  },
-  {
-    label: "Setup",
-    items: [
-      { page: "calibration", label: "Calibration", icon: ITarget, shortcutIndex: 5 },
-      { page: "devices", label: "Games & Devices", icon: IGamepad, shortcutIndex: 6 },
-      { page: "settings", label: "Settings", icon: ISettings, shortcutIndex: 7 },
-    ],
-  },
+const PRIMARY_NAV: NavItem[] = [
+  { page: "home", label: "Today", icon: IHome, shortcutIndex: 0 },
+  { page: "training", label: "Practice", icon: ITraining, shortcutIndex: 1 },
+  { page: "library", label: "Plays", icon: ILibrary, shortcutIndex: 2 },
+  { page: "progress", label: "Progress", icon: IProgress, shortcutIndex: 3 },
 ];
 
-const FLAT_PAGES: Page[] = ["home", "library", "session", "training", "progress", "calibration", "devices", "settings"];
+const TOOLS_NAV: NavItem[] = [
+  { page: "calibration", label: "Calibration Lab", icon: ITarget, shortcutIndex: 4 },
+  { page: "research", label: "Research Lab", icon: ILab, shortcutIndex: 5 },
+  { page: "settings", label: "Settings", icon: ISettings, shortcutIndex: 6 },
+];
+
+const FLAT_PAGES: Page[] = ["home", "training", "library", "progress", "calibration", "research", "settings"];
 
 function TitleBar({
   collapsed,
   onToggleSidebar,
   page,
-  views,
   activePlayTitle,
   syncProgress,
-  onSelectSubView,
+  onBackToPlays,
   onOpenPalette,
   onOpenHelp,
   games,
@@ -97,10 +84,9 @@ function TitleBar({
   collapsed: boolean;
   onToggleSidebar: () => void;
   page: Page;
-  views: PageViews;
   activePlayTitle: string | null;
   syncProgress: string | null;
-  onSelectSubView: (view: AnyView) => void;
+  onBackToPlays: () => void;
   onOpenPalette: () => void;
   onOpenHelp: () => void;
   games: GameId[];
@@ -114,9 +100,6 @@ function TitleBar({
       return null;
     }
   };
-  const subs = PAGE_SUBVIEWS[page];
-  const currentViewId = views[page];
-  const currentSub = subs.find((s) => s.id === currentViewId);
 
   return (
     <div className="titlebar">
@@ -131,31 +114,16 @@ function TitleBar({
       </button>
 
       <div className="tb-context">
-        <span className="tb-area">{PAGE_LABELS[page]}</span>
-        {page === "session" && activePlayTitle && (
+        {page === "session" && activePlayTitle ? (
           <>
+            <button type="button" className="btn ghost small" style={{ padding: "0 4px", minHeight: 22 }} onClick={onBackToPlays}>
+              Plays
+            </button>
             <span className="tb-sep" aria-hidden="true">/</span>
             <span className="tb-play ellipsis">{activePlayTitle}</span>
           </>
-        )}
-        {currentSub && (
-          <>
-            <span className="tb-sep" aria-hidden="true">/</span>
-            {collapsed && subs.length > 1 ? (
-              <OverflowMenu
-                label={currentSub.shortLabel ?? currentSub.label}
-                align="left"
-                items={subs.map((s) => ({
-                  id: s.id,
-                  label: s.label,
-                  checked: s.id === currentViewId,
-                  onSelect: () => onSelectSubView(s.id as AnyView),
-                }))}
-              />
-            ) : (
-              <span className="tb-view">{currentSub.shortLabel ?? currentSub.label}</span>
-            )}
-          </>
+        ) : (
+          <span className="tb-area">{PAGE_LABELS[page]}</span>
         )}
       </div>
 
@@ -209,16 +177,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [playId, setPlayId] = useState<number | null>(null);
   const [views, setViews] = useState<PageViews>(DEFAULT_VIEW);
-  const [expandedPages, setExpandedPages] = useState<Record<Page, boolean>>({
-    home: false,
-    library: false,
-    session: true,
-    training: false,
-    progress: false,
-    calibration: false,
-    devices: false,
-    settings: false,
-  });
+  const [devicesView, setDevicesView] = useState<DevicesView>("quaver");
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem("rhythmsync.sidebar_collapsed") === "1";
@@ -233,7 +192,11 @@ export default function App() {
   const [tourIndex, setTourIndex] = useState<number | null>(() => (tourDone() ? null : 0));
   const [libraryState, setLibraryState] = useState<LibraryViewState>(INITIAL_LIBRARY_STATE);
   const [version, setVersion] = useState(0);
-  const [gameState, setGameState] = useState<{ games: GameId[]; active: GameId | null }>({ games: [], active: null });
+  const [gameState, setGameState] = useState<{ games: GameId[]; active: GameId | null; quaverConnected: boolean }>({
+    games: [],
+    active: null,
+    quaverConnected: false,
+  });
   const [toastMsg, setToast] = useState<{ msg: string; kind: "ok" | "err"; ms?: number } | null>(null);
   const [toastHover, setToastHover] = useState(false);
   const [settings, setSettings] = useState<Record<string, string>>({});
@@ -244,7 +207,6 @@ export default function App() {
   const pendingPollRef = useRef(false);
   const logoTapRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
 
-  const last = playsCache[0] ?? null;
   const activePlay = useMemo(
     () => (playId != null ? playsCache.find((p) => p.id === playId) ?? null : null),
     [playsCache, playId],
@@ -480,21 +442,16 @@ export default function App() {
     } else if (p === "session" && id != null && id !== playId) {
       setViews((prev) => ({ ...prev, session: "review" }));
     }
-    if (PAGE_SUBVIEWS[p].length > 0) {
-      setExpandedPages({
-        home: false,
-        library: false,
-        session: p === "session",
-        training: p === "training",
-        progress: p === "progress",
-        calibration: p === "calibration",
-        devices: p === "devices",
-        settings: p === "settings",
-      });
-    }
     setPage(p);
     document.querySelector(".page")?.scrollTo({ top: 0 });
   }, [playId]);
+
+  const goGames = useCallback((sub: DevicesView = "quaver") => {
+    setDevicesView(sub);
+    setViews((prev) => ({ ...prev, settings: "games" }));
+    setPage("settings");
+    document.querySelector(".page")?.scrollTo({ top: 0 });
+  }, []);
 
   const toast = useCallback((msg: string, kind: "ok" | "err" = "ok") => {
     setToast({ msg, kind });
@@ -504,7 +461,14 @@ export default function App() {
     let live = true;
     api
       .appInfo()
-      .then((i) => live && setGameState({ games: i.games ?? [], active: i.active_game ?? null }))
+      .then((i) =>
+        live &&
+        setGameState({
+          games: i.games ?? [],
+          active: i.active_game ?? null,
+          quaverConnected: Boolean(i.quaver_dir),
+        }),
+      )
       .catch(() => {});
     return () => {
       live = false;
@@ -530,10 +494,13 @@ export default function App() {
       page,
       playId,
       views,
+      devicesView,
+      setDevicesView,
       sessionTab: views.session,
       setSessionTab,
       setView,
       go,
+      goGames,
       openCommandPalette,
       libraryState,
       setLibraryState,
@@ -544,10 +511,27 @@ export default function App() {
       reloadSettings,
       updater,
     }),
-    [page, playId, views, setSessionTab, setView, go, openCommandPalette, libraryState, toast, version, bump, settings, reloadSettings, updater],
+    [
+      page,
+      playId,
+      views,
+      devicesView,
+      setSessionTab,
+      setView,
+      go,
+      goGames,
+      openCommandPalette,
+      libraryState,
+      toast,
+      version,
+      bump,
+      settings,
+      reloadSettings,
+      updater,
+    ],
   );
 
-  // Global keyboard shortcuts: Ctrl+K palette, Ctrl+B sidebar, Alt+1..8 areas, Alt+Shift+1..5 sub-views.
+  // Global keyboard shortcuts: Ctrl+K palette, Ctrl+B sidebar, Alt+1..7 destinations, Alt+Shift+1..5 sub-views.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (document.body.dataset.calibrating === "1") return;
@@ -619,13 +603,42 @@ export default function App() {
   };
 
   const reduce = settings.reduce_motion === "1";
+  const hasOsu = gameState.games.includes("osu_mania");
+  const isConnected = gameState.quaverConnected || hasOsu;
+  const connectionLabel =
+    gameState.quaverConnected && hasOsu
+      ? "Quaver & osu! connected"
+      : gameState.quaverConnected
+        ? "Quaver connected"
+        : hasOsu
+          ? "osu!mania connected"
+          : "Connect a game";
+
+  const renderNavItem = ({ page: p, label, icon: Icon, shortcutIndex }: NavItem) => {
+    const isActive = page === p;
+    const tourFocus = tourIndex != null && TOUR_STEPS[tourIndex].page === p;
+    return (
+      <div key={p} className={`nav-row ${isActive ? "active" : ""} ${tourFocus ? "tour-focus" : ""}`}>
+        <button
+          type="button"
+          className={`nav-btn ${isActive ? "active" : ""}`}
+          aria-current={isActive ? "page" : undefined}
+          title={`${label} (Alt+${shortcutIndex + 1})`}
+          onClick={() => go(p)}
+        >
+          <Icon />
+          {!collapsed && <span className="nav-label">{label}</span>}
+        </button>
+      </div>
+    );
+  };
 
   return (
     <NavCtx.Provider value={nav}>
       <div className={`shell ${collapsed ? "sidebar-collapsed" : ""} ${reduce ? "reduce-motion" : ""}`}>
         <aside className="sidebar" aria-label="Application navigation">
           <div className="brand" title="RhythmSync" onClick={handleBrandClick}>
-            <Logo size={collapsed ? 30 : 32} />
+            <Logo size={collapsed ? 28 : 30} />
             {!collapsed && (
               <div className="brand-name">
                 Rhythm<b>Sync</b>
@@ -634,96 +647,66 @@ export default function App() {
           </div>
 
           <nav className="nav" aria-label="Main navigation">
-            {NAV_GROUPS.map((group, gi) => (
-              <div key={group.label} className="nav-group">
-                {!collapsed ? (
-                  <div className="nav-group-label">{group.label}</div>
+            <div className="nav-group">
+              {PRIMARY_NAV.map(renderNavItem)}
+            </div>
+
+            {(activePlay || page === "session") && (
+              <div className="nav-group">
+                {collapsed ? (
+                  <div className={`nav-row ${page === "session" ? "active" : ""}`}>
+                    <button
+                      type="button"
+                      className={`nav-btn ${page === "session" ? "active" : ""}`}
+                      aria-current={page === "session" ? "page" : undefined}
+                      title={activePlay ? `Analysis: ${activePlay.title}` : "Analysis"}
+                      onClick={() => go("session")}
+                    >
+                      <IAnalysis />
+                    </button>
+                  </div>
                 ) : (
-                  gi > 0 && <div className="nav-sep" />
+                  <button
+                    type="button"
+                    className={`nav-context-slot ${page === "session" ? "active" : ""}`}
+                    aria-current={page === "session" ? "page" : undefined}
+                    onClick={() => go("session")}
+                    title={activePlay ? `Open analysis for ${activePlay.title}` : "Open play analysis"}
+                  >
+                    <span className="nav-context-eyebrow">
+                      <span>Analysis</span>
+                      {activePlay && <span className={`grade ${activePlay.grade}`}>{activePlay.grade}</span>}
+                    </span>
+                    <span className="nav-context-title">{activePlay ? activePlay.title : "Selected play"}</span>
+                    {activePlay && (
+                      <span className="nav-context-sub">
+                        {activePlay.accuracy.toFixed(1)}%
+                        {activePlay.bias != null ? ` · ${activePlay.bias >= 0 ? "+" : "−"}${Math.abs(activePlay.bias).toFixed(0)} ms` : ""}
+                      </span>
+                    )}
+                  </button>
                 )}
-                {group.items.map(({ page: p, label, icon: Icon, shortcutIndex }) => {
-                  const isActive = page === p;
-                  const tourFocus = tourIndex != null && TOUR_STEPS[tourIndex].page === p;
-                  const subs = PAGE_SUBVIEWS[p];
-                  const hasSubs = subs.length > 0;
-                  const isExpanded = !collapsed && hasSubs && (expandedPages[p] || isActive);
-                  return (
-                    <div key={p} className="nav-branch">
-                      <div className={`nav-row ${isActive ? "active" : ""} ${tourFocus ? "tour-focus" : ""}`}>
-                        <button
-                          type="button"
-                          className={`nav-btn ${isActive ? "active" : ""}`}
-                          aria-current={isActive ? "page" : undefined}
-                          title={collapsed ? `${label} (Alt+${shortcutIndex + 1})` : `${label} (Alt+${shortcutIndex + 1})`}
-                          onClick={() => go(p)}
-                        >
-                          <Icon />
-                          {!collapsed && <span className="nav-label">{label}</span>}
-                        </button>
-                        {!collapsed && hasSubs && (
-                          <button
-                            type="button"
-                            className={`nav-expand ${isExpanded ? "open" : ""}`}
-                            aria-label={isExpanded ? `Collapse ${label} views` : `Expand ${label} views`}
-                            aria-expanded={isExpanded}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setExpandedPages((prev) => ({ ...prev, [p]: !isExpanded }));
-                            }}
-                          >
-                            <IChevron width={13} height={13} />
-                          </button>
-                        )}
-                      </div>
-                      {isExpanded && (
-                        <div className="nav-sub" role="group" aria-label={`${label} views`}>
-                          {subs.map((sub) => {
-                            const subActive = isActive && views[p] === sub.id;
-                            return (
-                              <button
-                                key={sub.id}
-                                type="button"
-                                className={subActive ? "active" : ""}
-                                aria-current={subActive ? "true" : undefined}
-                                onClick={() => go(p, undefined, sub.id as AnyView)}
-                              >
-                                <span>{sub.shortLabel ?? sub.label}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
               </div>
-            ))}
+            )}
+
+            <div className="nav-section-divider" />
+
+            <div className="nav-group">
+              {!collapsed && <div className="nav-group-label">Tools</div>}
+              {TOOLS_NAV.map(renderNavItem)}
+            </div>
           </nav>
 
           <div className="sidebar-footer">
-            {last && (
-              <button
-                type="button"
-                className="last-play"
-                onClick={() => go("session", last.id, "review")}
-                title={`Latest play: ${last.title} (${last.accuracy.toFixed(2)}%)`}
-              >
-                {collapsed ? (
-                  <span className={`grade ${last.grade}`}>{last.grade}</span>
-                ) : (
-                  <>
-                    <div className="meta">
-                      <div className="t">{last.title}</div>
-                      <div className="s">
-                        <span className="mono">{last.accuracy.toFixed(1)}%</span>
-                        {last.bias != null ? ` · ${last.bias >= 0 ? "+" : "−"}${Math.abs(last.bias).toFixed(0)} ms` : ""}
-                      </div>
-                    </div>
-                    <span className={`grade ${last.grade}`}>{last.grade}</span>
-                  </>
-                )}
-              </button>
-            )}
+            <button
+              type="button"
+              className={`sidebar-connection ${isConnected ? "connected" : ""}`}
+              title={`${connectionLabel} — open Games & Devices`}
+              onClick={() => goGames(hasOsu && !gameState.quaverConnected ? "osu" : "quaver")}
+            >
+              <span className="conn-dot" aria-hidden="true" />
+              {!collapsed && <span className="ellipsis">{connectionLabel}</span>}
+            </button>
           </div>
         </aside>
 
@@ -732,10 +715,9 @@ export default function App() {
             collapsed={collapsed}
             onToggleSidebar={toggleSidebar}
             page={page}
-            views={views}
             activePlayTitle={activePlay?.title ?? null}
             syncProgress={syncProgress}
-            onSelectSubView={(v) => setView(page, v as never)}
+            onBackToPlays={() => go("library")}
             onOpenPalette={() => setPaletteOpen(true)}
             onOpenHelp={() => setHelpOpen(true)}
             games={gameState.games}
@@ -789,12 +771,12 @@ export default function App() {
           <div className={`page ${page === "session" && views.session === "replay" ? "page-studio" : ""}`}>
             <div key={page === "session" ? `session-${playId}` : page} className="page-enter">
               {page === "home" && <Home />}
-              {page === "library" && <Library />}
-              {page === "session" && <Session id={playId} />}
               {page === "training" && <Training />}
+              {page === "library" && <Library />}
               {page === "progress" && <Progress />}
+              {page === "session" && <Session id={playId} />}
               {page === "calibration" && <Calibration />}
-              {page === "devices" && <Devices />}
+              {page === "research" && <ResearchLab />}
               {page === "settings" && <SettingsPage />}
             </div>
           </div>

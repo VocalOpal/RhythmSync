@@ -250,7 +250,7 @@ pub struct SessionAnalysis {
     pub head_histogram: Histogram,
     pub release_histogram: Histogram,
     pub lanes: Vec<GroupStats>,
-    /// Left-hand vs right-hand (and center thumb on 7K) timing breakdown.
+    /// Left-hand vs right-hand (and the center lane on odd key modes) timing breakdown.
     #[serde(default)]
     pub hands: Vec<GroupStats>,
     pub patterns: Vec<GroupStats>,
@@ -432,8 +432,7 @@ pub fn analyse_with_inputs(
     let mut lane_ids: Vec<u8> = heads.iter().map(|a| a.e.lane).collect();
     lane_ids.sort();
     lane_ids.dedup();
-    let max_lane = lane_ids.last().copied().unwrap_or(4).max(2);
-    let hand_lanes = if key_count >= 2 { key_count } else { max_lane };
+    let hand_lanes = if key_count > 0 { key_count } else { lane_ids.last().copied().unwrap_or(0) };
     let total_heads = heads.len();
     let total_miss = heads.iter().filter(|a| a.e.judgement == Judgement::Miss).count();
     let bins: [(f64, f64, &str); 5] = [(0.0, 4.0, "< 4"), (4.0, 8.0, "4–8"), (8.0, 12.0, "8–12"), (12.0, 16.0, "12–16"), (16.0, f64::INFINITY, "16+")];
@@ -509,7 +508,7 @@ pub fn analyse_with_inputs(
             for (hid, key, label, rule) in [
                 (0u8, "hand:left", "Left hand", "Left-side lanes (standard split layout)"),
                 (1u8, "hand:right", "Right hand", "Right-side lanes (standard split layout)"),
-                (2u8, "hand:center", "Center (thumb)", "Center lane on odd key counts (e.g. 7K lane 4)"),
+                (2u8, "hand:center", "Center (thumb)", "Center lane on odd key modes"),
             ] {
                 let (m, r): (Vec<&AnalysedEvent>, Vec<&AnalysedEvent>) =
                     heads_ref.iter().partition(|a| crate::patterns::hand_of(a.e.lane, hand_lanes) == hid);
@@ -753,7 +752,7 @@ pub fn analyse_with_inputs(
         }
     }
 
-    let co_hold = compute_co_hold(events, inputs, if key_count >= 2 { key_count } else { max_lane }, rate);
+    let co_hold = compute_co_hold(events, inputs, hand_lanes, rate);
     if let Some(ref ch) = co_hold {
         let same = &ch.co_onset_same_hand;
         let dwell_elevated = !ch.baseline_tap_dwell_ms.is_finite()
@@ -912,7 +911,7 @@ fn compute_co_hold(events: &[AnalysedEvent], inputs: &[InputEvent], key_count: u
     }
     let mut base_dwells: Vec<f64> = Vec::new();
     let mut buckets: [Vec<ObsTap>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let kc = key_count.max(2);
+    let kc = key_count;
 
     for a in events {
         if a.e.kind != EventKind::Head || ln_rels.contains_key(&a.e.note_index) || a.e.judgement == Judgement::Miss {
@@ -1852,7 +1851,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_7k_replay_uses_authoritative_key_count_for_hands() {
+    fn sparse_replays_use_authoritative_key_counts_for_hand_splits() {
         // Early-ended 7K replay that only contains notes in lanes 1..5 must still classify
         // lane 4 as center thumb and lane 5 as right hand (not lane 3 as center of a 5K chart).
         let mut events = Vec::new();
@@ -1884,5 +1883,21 @@ mod tests {
         assert_eq!(left.n_hits, 30);
         assert_eq!(center.n_hits, 10);
         assert_eq!(right.n_hits, 10);
+
+        for (keys, expected) in [
+            (1, [0, 10, 0]),
+            (5, [20, 10, 20]),
+            (6, [30, 0, 20]),
+            (8, [40, 0, 10]),
+            (9, [40, 10, 0]),
+            (10, [50, 0, 0]),
+        ] {
+            let source = if keys == 1 { events.chunks_exact(5).map(|chunk| chunk[0].clone()).collect() }
+                         else { events.clone() };
+            let a = analyse_with_inputs(&source, &[], keys, 1.0, W);
+            let hits = ["hand:left", "hand:center", "hand:right"]
+                .map(|key| a.hands.iter().find(|h| h.key == key).map_or(0, |h| h.n_hits));
+            assert_eq!(hits, expected, "{keys}K");
+        }
     }
 }

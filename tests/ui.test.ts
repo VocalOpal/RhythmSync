@@ -110,6 +110,28 @@ describe("Library and shared tab accessibility", () => {
     assert.match(html, /role="tab"[^>]*aria-selected="false"[^>]*tabindex="-1"[^>]*><span>First/);
     assert.match(html, /role="tab"[^>]*aria-selected="true"[^>]*tabindex="0"[^>]*><span>Second/);
   });
+
+  it("renders progressive disclosure and data-derived rhythm motifs only when backed by data", () => {
+    const discHtml = renderToStaticMarkup(createElement(ui.DisclosureLayer, {
+      title: "Investigate · Evidence",
+      meta: "n = 1954",
+      children: createElement("p", null, "Raw CI"),
+    }));
+    assert.match(discHtml, /<details class="investigate-layer">/);
+    assert.match(discHtml, /Investigate · Evidence/);
+
+    assert.equal(renderToStaticMarkup(createElement(ui.TimingCadenceStrip, { plays: [] })), "");
+    const cadenceHtml = renderToStaticMarkup(createElement(ui.TimingCadenceStrip, {
+      plays: [{ id: 1, title: "Test", bias: -18, accuracy: 95 }],
+    }));
+    assert.match(cadenceHtml, /cadence-note/);
+
+    assert.equal(renderToStaticMarkup(createElement(ui.LaneRhythmColumns, { lanes: [] })), "");
+    const laneHtml = renderToStaticMarkup(createElement(ui.LaneRhythmColumns, {
+      lanes: [{ lane: 1, label: "Lane 1 (Z)", accuracy: 96.4, mad: 12.1, median: -3, nMiss: 0 }],
+    }));
+    assert.match(laneHtml, /lane-motif-receptor[^>]*>Z</);
+  });
 });
 
 const sampleAnalysis: SessionAnalysis = {
@@ -301,13 +323,18 @@ describe("UI safety copy, coaching synthesis, and SSR component smoke checks", (
 
   it("exposes consistent sub-area navigation defaults across all multi-view areas", () => {
     assert.equal(Object.keys(PAGE_LABELS).length, 8);
+    assert.equal(PAGE_LABELS.home, "Today");
+    assert.equal(PAGE_LABELS.training, "Practice");
+    assert.equal(PAGE_LABELS.library, "Plays");
+    assert.equal(PAGE_LABELS.research, "Research Lab");
     assert.equal(PAGE_SUBVIEWS.session.length, 4);
     assert.ok(PAGE_SUBVIEWS.session.some((s) => s.id === "hands"));
-    assert.equal(PAGE_SUBVIEWS.training.length, 5);
-    assert.equal(PAGE_SUBVIEWS.progress.length, 5);
+    assert.equal(PAGE_SUBVIEWS.training.length, 4);
+    assert.equal(PAGE_SUBVIEWS.progress.length, 4);
     assert.equal(PAGE_SUBVIEWS.calibration.length, 4);
-    assert.equal(PAGE_SUBVIEWS.devices.length, 4);
-    assert.equal(PAGE_SUBVIEWS.settings.length, 4);
+    assert.equal(PAGE_SUBVIEWS.research.length, 2);
+    assert.equal(PAGE_SUBVIEWS.settings.length, 5);
+    assert.ok(PAGE_SUBVIEWS.settings.some((s) => s.id === "games"));
 
     for (const [page, subs] of Object.entries(PAGE_SUBVIEWS)) {
       if (subs.length > 0) {
@@ -339,6 +366,26 @@ describe("UI safety copy, coaching synthesis, and SSR component smoke checks", (
     );
     assert.equal(at144Cap?.kind, "fps_cap");
     assert.equal(at144Cap?.actionSetting, "CustomFpsLimit");
+  });
+
+  it("keeps the correct hand boundaries across key modes and skips unknown layouts", () => {
+    for (const [keys, leftEnd, center, rightStart] of [
+      [5, 2, 3, 4], [6, 3, null, 4], [8, 4, null, 5], [9, 4, 5, 6], [10, 5, null, 6],
+    ] as const) {
+      const analysis = { ...sampleAnalysis, hands: [], lanes: [] };
+      const events: AnalysedEvent[] = Array.from({ length: keys }, (_, i) => ({
+        note_index: i, lane: i + 1, kind: "head", target_ms: i * 100,
+        input_ms: i * 100, judgement: "marv", game_hit_difference: 0,
+        hit_error_ms: 0, miss_kind: null, tags: 0, local_nps: 10, position: 0.5,
+      }));
+      const cmp = buildHandComparison(analysis, events, keys, [], []);
+      assert.ok(cmp);
+      assert.equal(cmp.left.lanes.at(-1)?.label, `Lane ${leftEnd}`);
+      assert.equal(cmp.center?.lanes[0].label ?? null, center === null ? null : `Lane ${center}`);
+      assert.equal(cmp.right.lanes[0].label, `Lane ${rightStart}`);
+      assert.equal(cmp.right.lanes.at(-1)?.label, `Lane ${keys}`);
+      assert.equal(buildHandComparison(analysis, events, 0, [], []), null);
+    }
   });
 
   it("compares left vs right hand accurately and identifies the stronger hand", () => {

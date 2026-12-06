@@ -286,7 +286,7 @@ export interface Exercise {
   id: number; created_at: number; weakness_key: string; metric_key: string; title: string; purpose: string; instructions: string[];
   source_chart_id: number | null; practice_chart_id: number | null; section: PracticeSection | null; rate: number; target_reps: number;
   rest_seconds: number; target: string; baseline: { values: number[]; median: number }; status: "active" | "completed" | "abandoned";
-  completed_at: number | null; notes: string; chart_label: string | null; chart_length_ms?: number | null;
+  completed_at: number | null; notes: string; chart_label: string | null; chart_length_ms?: number | null; key_count?: number | null;
   evaluation: { metric_key: string; baseline: Phase; practice: Phase; retest: Phase; retention: Phase; transfer: Phase };
   coaching?: DrillCoaching;
   manual_attempts: number; clean_attempts: number; imported_attempts: number;
@@ -450,7 +450,7 @@ export interface SystemSnapshot {
 }
 
 export interface HomeData {
-  recent: PlaySummary[]; weaknesses: Weakness[];
+  recent: PlaySummary[]; weaknesses: Weakness[]; key_count?: number | null;
   active_exercises: {
     id: number; title: string; created_at: number; target_reps: number;
     auto_reps?: number; auto_clean?: number; recommended_rate?: number;
@@ -505,9 +505,9 @@ export interface Growth {
   comparisons: GrowthComparison[]; difficulty_then: number | null; difficulty_now: number | null;
   charts: ChartProgress[]; charts_improved: number; charts_median_change: number | null; sessions: GrowthSession[]; milestones: Milestone[];
   latest_sitting?: LatestSitting | null;
-  /** Key mode these numbers are for; 4K and 7K are never mixed. */
-  key_count?: number;
-  /** Key modes with plays in the active game, most recently played first. */
+  /** Key mode these numbers are for. */
+  key_count?: number | null;
+  /** Key modes with validated plays in the active game, in ascending order. */
   key_counts?: number[];
 }
 
@@ -1159,10 +1159,10 @@ export const api = {
   listPlays: () => invoke<PlaySummary[]>("list_plays"),
   getSession: (id: number) => invoke<SessionDetail>("get_session", { id }),
   updatePlay: (update: { id: number; tags?: string; device_profile_id?: number | null }) => invoke<void>("update_play", { update }),
-  getProfile: () => invoke<{ dimensions: DimensionTrend[]; validated_plays: number }>("get_profile"),
+  getProfile: (keyCount?: number) => invoke<{ dimensions: DimensionTrend[]; validated_plays: number; key_count: number | null }>("get_profile", { keyCount }),
   getGrowth: (window: number, keyCount?: number) => invoke<Growth>("get_growth", { window, keyCount }),
-  getWeaknesses: () => invoke<{ weaknesses: WeaknessItem[]; validated_plays: number }>("get_weaknesses"),
-  createExercise: (input: { weakness_key: string; rate: number | null; target_reps: number; rest_seconds: number; notes: string; chart_id?: number | null }) => invoke<number>("create_exercise", { input }),
+  getWeaknesses: (keyCount?: number) => invoke<{ weaknesses: WeaknessItem[]; validated_plays: number; key_count: number | null }>("get_weaknesses", { keyCount }),
+  createExercise: (input: { weakness_key: string; rate: number | null; target_reps: number; rest_seconds: number; notes: string; chart_id?: number | null }, keyCount?: number) => invoke<number>("create_exercise", { input, keyCount }),
   listExercises: () => invoke<Exercise[]>("list_exercises"),
   logAttempt: (exerciseId: number, clean: boolean, note: string) => invoke<void>("log_attempt", { exerciseId, clean, note }),
   updateExerciseRate: (exerciseId: number, rate: number) => invoke<void>("update_exercise_rate", { exerciseId, rate }),

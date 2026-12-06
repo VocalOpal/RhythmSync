@@ -45,8 +45,8 @@ describe("format helpers and learner logic", () => {
     assert.equal(up.nextRate, 0.9);
     assert.equal(up.delta, 0.05);
 
-    // 3 consecutive rough reps -> -0.05x
-    const down = suggestNextRate(0.85, [{ clean: false }, { clean: false }, { clean: false }, { clean: true }]);
+    // 2 consecutive rough reps -> -0.05x
+    const down = suggestNextRate(0.85, [{ clean: false }, { clean: false }, { clean: true }]);
     assert.equal(down.nextRate, 0.8);
     assert.equal(down.delta, -0.05);
 
@@ -54,10 +54,11 @@ describe("format helpers and learner logic", () => {
     const hold = suggestNextRate(0.85, [{ clean: true }, { clean: false }]);
     assert.equal(hold.nextRate, 0.85);
     assert.equal(hold.delta, 0);
+    assert.equal(suggestNextRate(0.85, [{ clean: false }, { clean: true }, { clean: false }]).delta, 0);
 
     // Clamps at bounds [0.5, 2.0]
     assert.equal(suggestNextRate(2.0, [{ clean: true }, { clean: true }]).nextRate, 2.0);
-    assert.equal(suggestNextRate(0.5, [{ clean: false }, { clean: false }, { clean: false }]).nextRate, 0.5);
+    assert.equal(suggestNextRate(0.5, [{ clean: false }, { clean: false }]).nextRate, 0.5);
   });
 
   it("maps drills to verified YouTube hand-training guides", () => {

@@ -4,7 +4,7 @@
 //! evaluated against a baseline taken *before* the exercise started, and
 //! practice, retest, retention and transfer are kept strictly separate.
 
-use crate::analysis::{AnalysedEvent, Insight, SessionAnalysis, MIN_GROUP_HITS};
+use crate::analysis::{AnalysedEvent, GroupStats, Insight, SessionAnalysis, MIN_GROUP_HITS};
 use crate::model::{EventKind, Judgement};
 use crate::patterns::{tag, TAGS};
 use crate::stats::{self, Interval};
@@ -33,16 +33,10 @@ pub fn metric_value(a: &SessionAnalysis, key: &str) -> Option<(f64, usize)> {
             let g = a.lanes.iter().find(|g| g.key == format!("lane:{l}"))?;
             g.bias_vs_rest.map(|i| (i.estimate.abs(), g.n_hits))
         }
-        ["pattern", p, "spread"] => a.patterns.iter().find(|g| g.key == format!("pattern:{p}")).filter(|g| g.n_hits >= min).map(|g| (g.summary.mad, g.n_hits)),
-        ["pattern", p, "miss_rate"] => a.patterns.iter().find(|g| g.key == format!("pattern:{p}")).filter(|g| g.n_events >= min).map(|g| (100.0 * g.miss_rate, g.n_events)),
-        ["density", "spread"] => {
-            let big: Vec<_> = a.density.iter().filter(|g| g.n_hits >= MIN_GROUP_HITS).collect();
-            (big.len() >= 2).then(|| (big[big.len() - 1].summary.mad - big[0].summary.mad, big[big.len() - 1].n_hits))
-        }
-        ["stamina", "spread"] => {
-            let (f, l) = (a.thirds.first()?, a.thirds.last()?);
-            (f.n_hits >= min && l.n_hits >= min).then(|| (l.summary.mad - f.summary.mad, l.n_hits))
-        }
+        ["pattern", p, "spread"] => group_stats(a, &format!("pattern:{p}")).filter(|g| g.n_hits >= min).map(|g| (g.summary.mad, g.n_hits)),
+        ["pattern", p, "miss_rate"] => group_stats(a, &format!("pattern:{p}")).filter(|g| g.n_events >= min).map(|g| (100.0 * g.miss_rate, g.n_events)),
+        ["density", "spread"] => spread_between_edges(&a.density, MIN_GROUP_HITS),
+        ["stamina", "spread"] => spread_between_thirds(&a.thirds, min),
         ["ln", "release_bias_abs"] => (a.releases.n >= min).then(|| (a.releases.median.abs(), a.releases.n)),
         ["ln", "early_release"] => (a.ln_count >= 10).then(|| (100.0 * a.early_releases as f64 / a.ln_count as f64, a.ln_count)),
         ["ln", "co_hold_same_hand"] => a.co_hold.as_ref().filter(|c| c.co_onset_same_hand.n >= 5).map(|c| (100.0 * c.co_onset_same_hand.co_hold_rate, c.co_onset_same_hand.n)),
@@ -51,6 +45,19 @@ pub fn metric_value(a: &SessionAnalysis, key: &str) -> Option<(f64, usize)> {
         ["chord", "spread"] => (a.chord_spread.n >= min).then(|| (a.chord_spread.median, a.chord_spread.n)),
         _ => None,
     }
+}
+
+fn spread_between_edges(groups: &[GroupStats], min_hits: usize) -> Option<(f64, usize)> {
+    let mut eligible = groups.iter().filter(|g| g.n_hits >= min_hits);
+    let low = eligible.next()?;
+    let high = eligible.next_back()?;
+    Some((high.summary.mad - low.summary.mad, high.n_hits))
+}
+
+fn spread_between_thirds(groups: &[GroupStats], min_hits: usize) -> Option<(f64, usize)> {
+    let (first, last) = (groups.first()?, groups.last()?);
+    (groups.len() >= 2 && first.n_hits >= min_hits && last.n_hits >= min_hits)
+        .then(|| (last.summary.mad - first.summary.mad, last.n_hits))
 }
 
 /// Which metric tracks a given insight key.
@@ -98,12 +105,12 @@ pub struct ExerciseTemplate {
 pub fn template_for(insight_key: &str) -> Option<ExerciseTemplate> {
     let metric_key = metric_for_insight(insight_key)?;
     let p: Vec<&str> = insight_key.split(':').collect();
-    let t = |title: &str, purpose: &str, instr: &[&str], rate: f64, target: &str, focus: Focus, cal: bool| ExerciseTemplate {
+    let t = |title: &str, purpose: &str, instr: &[&str], rate: f64, focus: Focus, cal: bool| ExerciseTemplate {
         title: title.into(),
         purpose: purpose.into(),
         instructions: instr.iter().map(|s| s.to_string()).collect(),
         suggested_rate: rate,
-        target: target.into(),
+        target: clean_threshold(&metric_key, None).1,
         focus,
         metric_key: metric_key.clone(),
         calibration_first: cal,
@@ -115,25 +122,29 @@ pub fn template_for(insight_key: &str) -> Option<ExerciseTemplate> {
             &["Run the audio and moving-target visual tap tests in the Calibration Lab first (with live dots hidden so feedback does not mask your natural anticipation; Aschersleben 2002).",
               "If the bias persists after calibration, play a low-density chart you know well at 1.0x, locking onto the auditory beat rather than reacting visually.",
               "After 2–3 reps on one chart, interleave with a second familiar chart (contextual interference; Shea & Morgan 1979) and stop before fatigue sets in."],
-            1.0, "Median error within ±3 ms", Focus::All, true),
+            1.0, Focus::All, true),
         ["drift"] => t(
             "Steady tempo hold",
             "Keep timing stable from start to finish without rushing or dragging.",
             &["Play the section shown at a comfortable rate (~85–90% clean execution; Wilson et al. 2019; Guadagnoli & Lee 2004), focusing on keeping the same relaxed tempo throughout.",
               "Rest 90–120 seconds between attempts and stop after 4–5 reps so fatigue does not reinforce drift.",
               "Retest after a night of sleep to capture offline motor consolidation (Walker et al. 2002)."],
-            0.9, "Start-to-end drift under 5 ms", Focus::All, false),
-        ["lane", l, _] => {
+            0.9, Focus::All, false),
+        ["lane", l, kind] => {
             let lane: u8 = l.parse().ok()?;
-            t(&format!("Lane {lane} control"),
-              &format!("Bring lane {lane} in line with your other lanes."),
+            let (title, purpose) = if *kind == "bias" {
+                (format!("Lane {lane} timing alignment"), format!("Bring lane {lane}'s median timing in line with the other lanes."))
+            } else {
+                (format!("Lane {lane} timing spread"), format!("Tighten the spread of hits on lane {lane}."))
+            };
+            t(&title, &purpose,
               &[&format!("Start the lane-{lane} section slowed to a challenge-point rate (~85–90% clean accuracy; Guadagnoli & Lee 2004)."),
                 "Aim for every lane to sound equally crisp on the receptor line; raise the rate by 0.05x only after two consecutive clean reps.",
                 "After 3 focused reps, interleave with another chart or ±0.05x rate variation to strengthen retention and transfer (Shea & Morgan 1979)."],
-              0.85, "Lane spread within 2 ms of your other lanes", Focus::Lane(lane), false)
+              0.85, Focus::Lane(lane), false)
         }
-        ["pattern", x, _] => {
-            let (bit, _, label, _) = TAGS.iter().find(|t| t.1 == *x).copied()?;
+        ["pattern", x, kind] => {
+            let (bit, _, label, _) = TAGS.iter().find(|t| t.1 == pattern_tag_key(x)).copied()?;
             let (title, how): (&str, &[&str]) = match bit {
                 tag::JACK | tag::MINIJACK | tag::LONGJACK => ("Jack control", &[
                     "Practise the repeated same-lane section below at a challenge-point rate (~85–90% clean; Wilson et al. 2019).",
@@ -184,7 +195,13 @@ pub fn template_for(insight_key: &str) -> Option<ExerciseTemplate> {
                     "Keep sessions short with rest between reps and interleave with a second chart for stronger retention (Cepeda et al. 2006).",
                 ]),
             };
-            t(title, &format!("Tighten timing on {}.", label.to_lowercase()), how, 0.85, "Spread for this pattern within 2 ms of your other notes", Focus::Tag(bit), false)
+            if *kind == "miss" {
+                t(&format!("{label} miss control"), &format!("Miss fewer notes on {}.", label.to_lowercase()),
+                  &["Slow this section until you can hit every note. Focus on the notes you tend to miss, then raise the rate after two clean reps."],
+                  0.85, Focus::Tag(bit), false)
+            } else {
+                t(title, &format!("Tighten timing on {}.", label.to_lowercase()), how, 0.85, Focus::Tag(bit), false)
+            }
         }
         ["density", _] => t(
             "Dense-section control",
@@ -192,28 +209,34 @@ pub fn template_for(insight_key: &str) -> Option<ExerciseTemplate> {
             &["Practise the densest section below at a rate where you hold ~85–90% clean timing (Guadagnoli & Lee 2004; Wilson et al. 2019).",
               "Increase rate by 0.05x after two clean attempts; take 60–90 s rest between reps.",
               "Interleave with a second dense chart and retest after overnight sleep consolidation (Walker et al. 2002)."],
-            0.85, "Dense-section spread within 3 ms of easy sections", Focus::Dense, false),
+            0.85, Focus::Dense, false),
         ["stamina", _] => t(
             "Sustained control with rest",
             "Keep consistency late in long charts without over-practising.",
             &["Play a full chart of moderate density staying relaxed in the opening third.",
               "Rest at least 3 minutes between plays; stop after 3 plays to avoid reinforcing fatigued mechanics.",
               "Space stamina sessions across days rather than grinding consecutively (distributed practice; Cepeda et al. 2006)."],
-            1.0, "Final-third spread no wider than the opening third", Focus::All, false),
-        ["ln", "early_release"] | ["ln", "release_bias"] => t(
-            "Hold and release",
+            1.0, Focus::All, false),
+        ["ln", "release_bias"] => t(
+            "Release timing alignment",
+            "Centre the release of long notes on the tail beat.",
+            &["Practise the LN-heavy section at a comfortable rate, counting the release beat until each tail meets the receptor.",
+              "Check whether your median release is early or late and adjust toward the beat."],
+            0.9, Focus::Releases, false),
+        ["ln", "early_release"] => t(
+            "Prevent early releases",
             "Release long notes on time instead of letting go early.",
             &["Practise the LN-heavy section below slowed down, counting the release beat until the tail meets the receptor.",
               "Interleave with a second LN chart once you hit two clean reps so release timing generalizes (Shea & Morgan 1979).",
               "Rest 60–90 s between reps and retest after a night of sleep (Walker et al. 2002)."],
-            0.9, "Early releases under 5% and median release within ±5 ms", Focus::Releases, false),
+            0.9, Focus::Releases, false),
         ["ln", "co_hold_same_hand"] => t(
             "LN+Tap finger independence",
             "Release the tap finger cleanly on simultaneous LN+tap chords instead of holding both keys down together.",
             &["On every simultaneous LN+tap chord, intentionally bounce the tap finger straight back up while keeping light, steady weight on the held LN finger.",
               "Start slowed down (0.85×) so you can feel the tap finger lift independently without early-releasing the LN; raise +0.05× after two clean reps.",
               "Interleave with a second LN-hybrid chart before finishing so independent finger release transfers across patterns (Shea & Morgan 1979)."],
-            0.85, "Same-hand co-hold rate ≤ 25% without early LN releases", Focus::Tag(tag::SAME_HAND_LN | tag::HOLD_AND_TAP), false),
+            0.85, Focus::Tag(tag::SAME_HAND_LN | tag::HOLD_AND_TAP), false),
         _ => return None,
     })
 }
@@ -439,12 +462,12 @@ pub fn evaluate_exercise(
     evaluate_exercise_full(metric_key, points, &[], started_at, completed_at, completed_at.is_some(), &pcharts, source_chart)
 }
 
-/// Full exercise evaluation supporting linked practice-clip charts (kept strictly separate from
-/// global/transfer plays) and distinguishing completed vs abandoned end timestamps.
+/// Full exercise evaluation with drill measurements used in Practice and full-song trend
+/// measurements used for the other phases.
 pub fn evaluate_exercise_full(
     metric_key: &str,
     points: &[MetricPoint],
-    clip_points: &[MetricPoint],
+    practice_points: &[MetricPoint],
     started_at: i64,
     ended_at: Option<i64>,
     is_completed: bool,
@@ -452,7 +475,7 @@ pub fn evaluate_exercise_full(
     source_chart: Option<i64>,
 ) -> ExerciseEvaluation {
     let mut all_base: Vec<&MetricPoint> = points.iter().filter(|p| p.played_at_ms < started_at).collect();
-    all_base.sort_by_key(|p| std::cmp::Reverse(p.played_at_ms));
+    all_base.sort_by_key(|p| std::cmp::Reverse((p.played_at_ms, p.play_id)));
     all_base.truncate(10);
     let all_base_vals: Vec<f64> = all_base.iter().map(|p| p.value).collect();
 
@@ -462,7 +485,7 @@ pub fn evaluate_exercise_full(
         Some(sc) => points.iter().filter(|p| p.played_at_ms < started_at && p.chart_id == sc).collect(),
         None => Vec::new(),
     };
-    chart_base.sort_by_key(|p| std::cmp::Reverse(p.played_at_ms));
+    chart_base.sort_by_key(|p| std::cmp::Reverse((p.played_at_ms, p.play_id)));
     chart_base.truncate(10);
     let use_chart_base = chart_base.len() >= MIN_PHASE_PLAYS;
     let source_base_vals: Vec<f64> = if use_chart_base {
@@ -478,15 +501,19 @@ pub fn evaluate_exercise_full(
         .iter()
         .filter(|p| p.played_at_ms >= started_at && p.played_at_ms < end && is_practice_chart(p.chart_id))
         .collect();
-    // Linked drill-clip plays belong strictly in the Practice phase (never Transfer).
-    for cp in clip_points {
-        if cp.played_at_ms >= started_at && cp.played_at_ms < end && !practice.iter().any(|p| p.play_id == cp.play_id) {
-            practice.push(cp);
+    // The grader's measurement takes precedence when both sample floors are satisfied.
+    for point in practice_points {
+        if point.played_at_ms >= started_at && point.played_at_ms < end {
+            if let Some(existing) = practice.iter_mut().find(|p| p.play_id == point.play_id) {
+                *existing = point;
+            } else {
+                practice.push(point);
+            }
         }
     }
     let completed_ts = is_completed.then_some(ended_at).flatten();
     let after = completed_ts.unwrap_or(started_at);
-    let practice_only_source = practice_charts.len() == 1 && Some(practice_charts[0]) == source_chart && clip_points.is_empty();
+    let practice_only_source = practice_charts.len() == 1 && Some(practice_charts[0]) == source_chart;
     let retest: Vec<&MetricPoint> = if !is_completed && ended_at.is_some() {
         Vec::new()
     } else {
@@ -505,11 +532,7 @@ pub fn evaluate_exercise_full(
         None => Vec::new(),
     };
     let transfer: Vec<&MetricPoint> = points.iter().filter(|p| p.played_at_ms >= started_at && !in_ex(p.chart_id)).collect();
-    let base_note = if use_chart_base {
-        "Chart-matched baseline on the source chart (retest/retention use this; transfer uses all charts)."
-    } else {
-        "Your last 10 plays (any chart) before the exercise started."
-    };
+    let base_note = "Up to 10 measurable plays before this drill, used for phase comparisons.";
     let retest_desc = if use_chart_base {
         "The original chart within 7 days after completing (vs chart-matched baseline)."
     } else {
@@ -546,6 +569,8 @@ pub struct DrillPlayInput {
     pub ended_early: bool,
     pub is_clip: bool,
     pub analysis: SessionAnalysis,
+    /// Optional replay events for a group comparison below the analysis CI sample floor.
+    pub events: Vec<AnalysedEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,88 +635,131 @@ pub fn metric_unit(metric_key: &str) -> &'static str {
     }
 }
 
-/// Compute a personal, statistically grounded clean-rep threshold from the skill target and
-/// the player's own pre-drill baseline median (lower is always better).
-pub fn clean_threshold(metric_key: &str, baseline_median: Option<f64>) -> (f64, String) {
-    let b = baseline_median.filter(|v| v.is_finite() && *v > 0.0);
-    let parts: Vec<&str> = metric_key.split(':').collect();
-    match parts.as_slice() {
-        ["bias_abs"] => {
-            let t = b.map(|v| (v * 0.65).clamp(3.0, 8.0)).unwrap_or(4.5);
-            (t, format!("|median error| ≤ {t:.1} ms"))
-        }
-        ["drift_abs"] => {
-            let t = b.map(|v| (v * 0.70).clamp(5.0, 10.0)).unwrap_or(6.0);
-            (t, format!("|start→end drift| ≤ {t:.1} ms"))
-        }
-        ["ln", "release_bias_abs"] => {
-            let t = b.map(|v| (v * 0.70).clamp(5.0, 12.0)).unwrap_or(7.0);
-            (t, format!("|release median| ≤ {t:.1} ms & early ≤ 10%"))
-        }
-        ["ln", "early_release"] => {
-            let t = b.map(|v| (v * 0.60).clamp(5.0, 12.0)).unwrap_or(6.0);
-            (t, format!("early releases ≤ {t:.1}%"))
-        }
-        ["ln", "co_hold_same_hand"] => {
-            let t = b.map(|v| (v * 0.65).clamp(15.0, 35.0)).unwrap_or(25.0);
-            (t, format!("same-hand co-hold ≤ {t:.0}%"))
-        }
-        ["lane", l, "spread"] => {
-            let t = b.map(|v| (v * 0.85).clamp(9.0, 22.0)).unwrap_or(14.0);
-            (t, format!("lane {l} spread ≤ {t:.1} ms (or within 2.5 ms of rest)"))
-        }
-        ["lane", l, "bias_abs"] => {
-            let t = b.map(|v| (v * 0.65).clamp(3.0, 7.5)).unwrap_or(4.0);
-            (t, format!("|lane {l} bias vs rest| ≤ {t:.1} ms"))
-        }
-        ["pattern", p, "spread"] => {
-            let t = b.map(|v| (v * 0.85).clamp(9.0, 22.0)).unwrap_or(14.0);
-            (t, format!("{p} spread ≤ {t:.1} ms (or within 2.5 ms of rest)"))
-        }
-        ["pattern", p, "miss_rate"] => {
-            let t = b.map(|v| (v * 0.60).clamp(2.5, 8.0)).unwrap_or(4.0);
-            (t, format!("{p} miss rate ≤ {t:.1}%"))
-        }
-        ["density", "spread"] | ["stamina", "spread"] => {
-            let t = b.map(|v| (v * 0.70).clamp(3.0, 8.0)).unwrap_or(4.0);
-            (t, format!("spread climb ≤ {t:.1} ms"))
-        }
-        ["chord", "spread"] => {
-            let t = b.map(|v| (v * 0.80).clamp(6.0, 14.0)).unwrap_or(9.0);
-            (t, format!("chord spread ≤ {t:.1} ms"))
-        }
-        _ => {
-            let t = b.map(|v| (v * 0.85).clamp(9.0, 20.0)).unwrap_or(14.0);
-            (t, format!("timing spread ≤ {t:.1} ms"))
-        }
-    }
+const RELATIVE_SPREAD_MS: f64 = 2.5;
+const RELATIVE_MIN_HITS: usize = 8;
+const GROUP_MISS_PCT: f64 = 8.0;
+const HEAD_MISS_PCT: f64 = 15.0;
+const MIN_ACCURACY: f64 = 65.0;
+const EARLY_RELEASE_PCT: f64 = 10.0;
+const RELEASE_MIN_NOTES: usize = 5;
+const CLIP_DENSITY_MIN_HITS: usize = 8;
+
+// Compare and print the same numbers, including at exact equality.
+fn shown(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
 }
 
-/// Short-clip-friendly metric extraction (lower minimum note count than full-chart trends so
-/// 15–25 s practice clips still get direct target-metric grading).
-fn drill_metric_value(a: &SessionAnalysis, key: &str) -> Option<(f64, usize)> {
-    if let Some(v) = metric_value(a, key) {
-        return Some(v);
+fn spread_group(key: &str) -> Option<&str> {
+    let (group, metric) = key.rsplit_once(':')?;
+    (metric == "spread" && (group.starts_with("lane:") || group.starts_with("pattern:"))).then_some(group)
+}
+
+fn pattern_tag_key(key: &str) -> &str {
+    if key == "jacks" { "jack" } else { key }
+}
+
+fn group_stats<'a>(a: &'a SessionAnalysis, group: &str) -> Option<&'a GroupStats> {
+    a.lanes.iter().chain(&a.patterns).find(|g| g.key == group)
+        .or_else(|| (group == "pattern:jacks").then(|| a.patterns.iter().find(|g| g.key == "pattern:jack")).flatten())
+}
+
+fn rest_hit_errors(events: &[AnalysedEvent], group: &str) -> Option<Vec<f64>> {
+    let (kind, id) = group.split_once(':')?;
+    let focus = match kind {
+        "lane" => Focus::Lane(id.parse().ok()?),
+        "pattern" => Focus::Tag(TAGS.iter().find(|t| t.1 == pattern_tag_key(id))?.0),
+        _ => return None,
+    };
+    Some(events.iter()
+        .filter(|ev| ev.e.kind == EventKind::Head && ev.e.judgement != Judgement::Miss && !matches(ev, focus))
+        .filter_map(|ev| ev.e.hit_error_ms)
+        .filter(|error| error.is_finite())
+        .collect())
+}
+
+/// Whether a saved analysis needs the raw events to compare this group with the rest.
+pub fn drill_needs_events(a: &SessionAnalysis, key: &str) -> bool {
+    if let Some(group) = spread_group(key) {
+        return group_stats(a, group).is_some_and(|g| g.n_hits >= RELATIVE_MIN_HITS && g.spread_vs_rest.is_none());
     }
-    let parts: Vec<&str> = key.split(':').collect();
-    let min = 5usize;
-    match parts.as_slice() {
-        ["bias_abs"] => (a.heads.n >= min).then(|| (a.heads.median.abs(), a.heads.n)),
-        ["spread"] => (a.heads.n >= min).then(|| (a.heads.mad, a.heads.n)),
-        ["drift_abs"] => a.drift.as_ref().filter(|_| a.heads.n >= 40).map(|d| ((d.end_ms - d.start_ms).abs(), a.heads.n)),
-        ["lane", l, "spread"] => a.lanes.iter().find(|g| g.key == format!("lane:{l}")).filter(|g| g.n_hits >= min).map(|g| (g.summary.mad, g.n_hits)),
-        ["lane", l, "bias_abs"] => a.lanes.iter().find(|g| g.key == format!("lane:{l}")).filter(|g| g.n_hits >= min).map(|g| {
-            let diff = g.bias_vs_rest.map(|i| i.estimate.abs()).unwrap_or_else(|| (g.summary.median - a.heads.median).abs());
-            (diff, g.n_hits)
-        }),
-        ["pattern", p, "spread"] => a.patterns.iter().find(|g| g.key == format!("pattern:{p}")).filter(|g| g.n_hits >= min).map(|g| (g.summary.mad, g.n_hits)),
-        ["pattern", p, "miss_rate"] => a.patterns.iter().find(|g| g.key == format!("pattern:{p}")).filter(|g| g.n_events >= min).map(|g| (100.0 * g.miss_rate, g.n_events)),
-        ["ln", "release_bias_abs"] => (a.releases.n >= min).then(|| (a.releases.median.abs(), a.releases.n)),
-        ["ln", "early_release"] => (a.ln_count >= min).then(|| (100.0 * a.early_releases as f64 / a.ln_count as f64, a.ln_count)),
-        ["ln", "co_hold_same_hand"] => a.co_hold.as_ref().filter(|c| c.co_onset_same_hand.n >= 3).map(|c| (100.0 * c.co_onset_same_hand.co_hold_rate, c.co_onset_same_hand.n)),
-        ["chord", "spread"] => (a.chord_spread.n >= min).then(|| (a.chord_spread.median, a.chord_spread.n)),
-        _ => None,
+    key.strip_suffix(":bias_abs").filter(|group| group.starts_with("lane:"))
+        .and_then(|group| group_stats(a, group))
+        .is_some_and(|g| g.n_hits >= 5 && g.bias_vs_rest.is_none())
+}
+
+/// Compute the clean-rep target and all of its grading conditions.
+pub fn clean_threshold(metric_key: &str, baseline_median: Option<f64>) -> (f64, String) {
+    let target = |factor: f64, min: f64, max: f64, default: f64| {
+        shown(baseline_median.filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v * factor).clamp(min, max)).unwrap_or(default))
+    };
+    let parts: Vec<&str> = metric_key.split(':').collect();
+    let (threshold, label) = match parts.as_slice() {
+        ["bias_abs"] => (target(0.65, 3.0, 8.0, 4.5), "Absolute median timing error".into()),
+        ["drift_abs"] => (target(0.70, 5.0, 10.0, 6.0), "Absolute start-to-end drift".into()),
+        ["ln", "release_bias_abs"] => (target(0.70, 5.0, 12.0, 7.0), "Absolute median release error".into()),
+        ["ln", "early_release"] => (target(0.60, 5.0, 12.0, 6.0), "Early releases".into()),
+        ["ln", "co_hold_same_hand"] => (target(0.65, 15.0, 35.0, 25.0), "Same-hand co-hold rate".into()),
+        ["lane", l, "spread"] => (target(0.85, 9.0, 22.0, 14.0), format!("Lane {l} spread")),
+        ["lane", l, "bias_abs"] => (target(0.65, 3.0, 7.5, 4.0), format!("Absolute lane {l} bias vs other lanes")),
+        ["pattern", p, "spread"] => (target(0.85, 9.0, 22.0, 14.0), format!("{p} spread")),
+        ["pattern", p, "miss_rate"] => (target(0.60, 2.5, 8.0, 4.0), format!("{p} miss rate")),
+        ["density", "spread"] => (target(0.70, 3.0, 8.0, 4.0), "Spread increase from low to high density".into()),
+        ["stamina", "spread"] => (target(0.70, 3.0, 8.0, 4.0), "Spread increase from first to final third".into()),
+        ["chord", "spread"] => (target(0.80, 6.0, 14.0, 9.0), "Chord spread".into()),
+        _ => (target(0.85, 9.0, 20.0, 14.0), "Timing spread".into()),
+    };
+    let unit = if metric_unit(metric_key) == "%" { "%" } else { " ms" };
+    let mut goal = format!("{label} ≤ {threshold:.1}{unit}");
+    if spread_group(metric_key).is_some() {
+        goal.push_str(&format!(" or at most {RELATIVE_SPREAD_MS:.1} ms wider than the rest ({RELATIVE_MIN_HITS}+ hits each). Group misses ≤ {GROUP_MISS_PCT:.1}%"));
     }
+    if metric_key == "ln:release_bias_abs" {
+        goal.push_str(&format!(". Early releases ≤ {EARLY_RELEASE_PCT:.1}% with {RELEASE_MIN_NOTES}+ long notes"));
+    }
+    goal.push_str(&format!(". Finish with accuracy ≥ {MIN_ACCURACY:.1}% and head misses ≤ {HEAD_MISS_PCT:.1}%."));
+    (threshold, goal)
+}
+
+/// Per-play metric for grading and Practice evaluation, with smaller sample floors than trends.
+pub fn drill_metric_value(play: &DrillPlayInput, key: &str) -> Option<(f64, usize)> {
+    let a = &play.analysis;
+    metric_value(a, key).or_else(|| {
+        let parts: Vec<&str> = key.split(':').collect();
+        let min = 5;
+        match parts.as_slice() {
+            ["bias_abs"] => (a.heads.n >= min).then(|| (a.heads.median.abs(), a.heads.n)),
+            ["spread"] => (a.heads.n >= min).then(|| (a.heads.mad, a.heads.n)),
+            ["drift_abs"] => a.drift.as_ref().filter(|_| a.heads.n >= 40).map(|d| ((d.end_ms - d.start_ms).abs(), a.heads.n)),
+            ["lane", l, "bias_abs"] => {
+                let group = format!("lane:{l}");
+                let g = group_stats(a, &group).filter(|g| g.n_hits >= min)?;
+                let rest = rest_hit_errors(&play.events, &group)?;
+                (rest.len() >= min).then(|| ((g.summary.median - stats::median(&rest)).abs(), g.n_hits))
+            }
+            ["lane" | "pattern", _, "spread"] => group_stats(a, spread_group(key)?)
+                .filter(|g| g.n_hits >= min).map(|g| (g.summary.mad, g.n_hits)),
+            ["pattern", p, "miss_rate"] => group_stats(a, &format!("pattern:{p}"))
+                .filter(|g| g.n_events >= min).map(|g| (100.0 * g.miss_rate, g.n_events)),
+            ["density", "spread"] => spread_between_edges(&a.density, CLIP_DENSITY_MIN_HITS),
+            ["stamina", "spread"] => spread_between_thirds(&a.thirds, min),
+            ["ln", "release_bias_abs"] => (a.releases.n >= min).then(|| (a.releases.median.abs(), a.releases.n)),
+            ["ln", "early_release"] => (a.ln_count >= min).then(|| (100.0 * a.early_releases as f64 / a.ln_count as f64, a.ln_count)),
+            ["ln", "co_hold_same_hand"] => a.co_hold.as_ref().filter(|c| c.co_onset_same_hand.n >= 3)
+                .map(|c| (100.0 * c.co_onset_same_hand.co_hold_rate, c.co_onset_same_hand.n)),
+            ["chord", "spread"] => (a.chord_spread.n >= min).then(|| (a.chord_spread.median, a.chord_spread.n)),
+            _ => None,
+        }
+    }).filter(|(value, _)| value.is_finite())
+}
+
+fn relative_spread(play: &DrillPlayInput, group: &str, g: &GroupStats) -> Option<f64> {
+    if let Some(ci) = g.spread_vs_rest {
+        return Some(ci.estimate);
+    }
+    let rest = rest_hit_errors(&play.events, group)?;
+    (g.n_hits >= RELATIVE_MIN_HITS && rest.len() >= RELATIVE_MIN_HITS)
+        .then(|| g.summary.mad - stats::mad(&rest))
 }
 
 /// Automatically grade a single validated Quaver replay against an exercise's target metric,
@@ -711,7 +779,7 @@ fn grade_drill_play_ctx(
 ) -> GradedRep {
     let unit = metric_unit(metric_key).to_string();
     let (threshold, _) = clean_threshold(metric_key, baseline_median);
-    let mv = drill_metric_value(&play.analysis, metric_key);
+    let mv = drill_metric_value(play, metric_key);
     let val_opt = mv.map(|(v, _)| v);
 
     let head_misses: usize = play.analysis.lanes.iter().map(|g| g.n_miss).sum();
@@ -742,7 +810,12 @@ fn grade_drill_play_ctx(
     // Only flag genuine mashing / breakdown (high miss rate or collapsed accuracy).
     // Do NOT punish moderate accuracy (~75–84%) when misses are low, since a global offset shift
     // alone can cap accuracy around 80% even on controlled, near-zero-miss reps.
-    if miss_pct > 15.0 || play.accuracy < 65.0 {
+    if shown(miss_pct) > HEAD_MISS_PCT || shown(play.accuracy) < MIN_ACCURACY {
+        let gate = if shown(miss_pct) > HEAD_MISS_PCT {
+            format!("Head misses {:.1}% > {HEAD_MISS_PCT:.1}%", shown(miss_pct))
+        } else {
+            format!("Accuracy {:.1}% < {MIN_ACCURACY:.1}%", shown(play.accuracy))
+        };
         return GradedRep {
             play_id: Some(play.play_id),
             played_at_ms: play.played_at_ms,
@@ -758,12 +831,11 @@ fn grade_drill_play_ctx(
             tier: "building".into(),
             win: None,
             is_warmup: false,
-            reason: format!("High miss rate ({:.1}% misses, {:.1}% acc) — ease speed back to lock in clean control", miss_pct, play.accuracy),
+            reason: format!("{gate}. Ease the speed back to regain control."),
             source: "replay".into(),
         };
     }
 
-    let parts: Vec<&str> = metric_key.split(':').collect();
     let base_valid = baseline_median.filter(|b| b.is_finite() && *b > 0.0);
     let acc_gain = prev_acc.and_then(|(pa, pr)| {
         let diff = play.accuracy - pa;
@@ -773,35 +845,28 @@ fn grade_drill_play_ctx(
     let (clean, tier, win, reason) = match mv {
         Some((val, n)) => {
             let mut extra_fail: Option<String> = None;
-            let mut relative_pass = false;
+            let mut relative = None;
             let mut silver_lining: Option<String> = None;
 
-            if parts.as_slice() == ["ln", "release_bias_abs"] && play.analysis.ln_count >= 5 {
-                let er_pct = 100.0 * play.analysis.early_releases as f64 / play.analysis.ln_count as f64;
-                if er_pct > 10.0 {
-                    extra_fail = Some(format!("early releases {er_pct:.1}% > 10%"));
+            if metric_key == "ln:release_bias_abs" && play.analysis.ln_count >= RELEASE_MIN_NOTES {
+                let er_pct = shown(100.0 * play.analysis.early_releases as f64 / play.analysis.ln_count as f64);
+                if er_pct > EARLY_RELEASE_PCT {
+                    extra_fail = Some(format!("early releases {er_pct:.1}% > {EARLY_RELEASE_PCT:.1}%"));
                 } else if play.analysis.early_releases == 0 {
                     silver_lining = Some(format!("0 early releases (0/{})", play.analysis.ln_count));
                 }
             }
-            if let ["lane", l, "spread"] = parts.as_slice() {
-                if let Some(g) = play.analysis.lanes.iter().find(|g| g.key == format!("lane:{l}")) {
-                    if g.miss_rate > 0.08 {
-                        extra_fail = Some(format!("lane {l} misses {:.1}% > 8%", 100.0 * g.miss_rate));
-                    } else if g.spread_vs_rest.is_some_and(|d| d.estimate <= 2.5) {
-                        relative_pass = true;
+            if let Some(group) = spread_group(metric_key) {
+                if let Some(g) = group_stats(&play.analysis, group) {
+                    let misses = shown(100.0 * g.miss_rate);
+                    if misses > GROUP_MISS_PCT {
+                        extra_fail = Some(format!("group misses {misses:.1}% > {GROUP_MISS_PCT:.1}%"));
                     }
+                    relative = relative_spread(play, group, g).map(shown);
                 }
             }
-            if let ["pattern", p, "spread"] = parts.as_slice() {
-                if let Some(g) = play.analysis.patterns.iter().find(|g| g.key == format!("pattern:{p}")) {
-                    if g.miss_rate > 0.08 {
-                        extra_fail = Some(format!("{p} misses {:.1}% > 8%", 100.0 * g.miss_rate));
-                    } else if g.spread_vs_rest.is_some_and(|d| d.estimate <= 2.5) {
-                        relative_pass = true;
-                    }
-                }
-            }
+            let absolute_pass = shown(val) <= threshold;
+            let relative_pass = relative.is_some_and(|diff| diff <= RELATIVE_SPREAD_MS);
 
             let is_new_best = best_so_far.is_some_and(|b| val < b - 0.3);
             let beat_base_pct = base_valid.and_then(|b| {
@@ -811,7 +876,7 @@ fn grade_drill_play_ctx(
             let beat_prev = prev_val.and_then(|pv| (val <= pv - 1.0).then_some(pv - val));
             let close_to_clean = val <= threshold * 1.25;
 
-            if extra_fail.is_none() && (val <= threshold || relative_pass) {
+            if extra_fail.is_none() && (absolute_pass || relative_pass) {
                 let win_tag = if is_new_best {
                     Some(format!("New drill best: {val:.1} {unit}!"))
                 } else if let Some(pct) = beat_base_pct {
@@ -821,14 +886,13 @@ fn grade_drill_play_ctx(
                 } else {
                     Some("Hit target cleanly".into())
                 };
-                let how = if val <= threshold {
-                    format!("{val:.1} {unit} ≤ {threshold:.1} {unit} target")
-                } else {
-                    format!("{val:.1} {unit}, matched rest of chart")
+                let how = match relative.filter(|_| !absolute_pass) {
+                    Some(diff) => format!("Spread vs rest {diff:+.1} ms (limit {RELATIVE_SPREAD_MS:.1} ms)"),
+                    None => format!("{:.1} {unit} ≤ {threshold:.1} {unit} target", shown(val)),
                 };
                 (true, "clean".to_string(), win_tag, format!("{how} (n={n}) · {:.1}% @ {:.2}x", play.accuracy, play.rate))
             } else if extra_fail.is_none() && (beat_base_pct.is_some() || beat_prev.is_some() || close_to_clean || acc_gain.is_some()) {
-                let gap = (val - threshold).max(0.0);
+                let gap = shown(shown(val) - threshold);
                 let win_tag = if is_new_best {
                     Some(format!("New drill best: {val:.1} {unit}"))
                 } else if let Some(pct) = beat_base_pct {
@@ -841,7 +905,7 @@ fn grade_drill_play_ctx(
                     Some(format!("Only {gap:.1} {unit} from Clean"))
                 };
                 let extra_note = silver_lining.map(|s| format!(" · {s}")).unwrap_or_default();
-                let msg = format!("{val:.1} {unit} ({gap:.1} {unit} from Clean target){extra_note} · {:.1}% @ {:.2}x", play.accuracy, play.rate);
+                let msg = format!("{:.1} {unit} ({gap:.1} {unit} from Clean target){extra_note} · {:.1}% @ {:.2}x", shown(val), play.accuracy, play.rate);
                 (false, "progress".to_string(), win_tag, msg)
             } else {
                 let ef_note = extra_fail.map(|ef| format!(" ({ef})")).unwrap_or_default();
@@ -849,21 +913,17 @@ fn grade_drill_play_ctx(
                     .or_else(|| acc_gain.map(|da| format!("+{da:.1}% acc vs last rep")))
                     .map(|s| format!(" · nice: {s}"))
                     .unwrap_or_default();
-                let msg = format!("{val:.1} {unit} vs {threshold:.1} {unit} target{ef_note}{positive} · {:.1}% @ {:.2}x", play.accuracy, play.rate);
+                let msg = format!("{:.1} {unit} vs {threshold:.1} {unit} target{ef_note}{positive} · {:.1}% @ {:.2}x", shown(val), play.accuracy, play.rate);
                 (false, "building".to_string(), None, msg)
             }
         }
         None => {
-            let mad = play.analysis.heads.mad;
-            let ok = play.accuracy >= 92.0 && mad.is_finite() && mad <= 18.0;
-            let prog = !ok && (acc_gain.is_some() || (play.accuracy >= 85.0 && miss_pct <= 5.0));
-            if ok {
-                (true, "clean".into(), Some("Clean control".into()), format!("Clean control ({:.1}% acc, {mad:.1} ms spread @ {:.2}x)", play.accuracy, play.rate))
-            } else if prog {
-                (false, "progress".into(), acc_gain.map(|da| format!("+{da:.1}% acc vs last rep")), format!("Good control ({:.1}% acc, {mad:.1} ms spread @ {:.2}x)", play.accuracy, play.rate))
+            let reason = if metric_key == "density:spread" {
+                format!("Need {CLIP_DENSITY_MIN_HITS}+ hits in each of two density bins to grade this rep.")
             } else {
-                (false, "building".into(), None, format!("Building control ({:.1}% acc, {mad:.1} ms spread @ {:.2}x)", play.accuracy, play.rate))
-            }
+                "Too few relevant hits or notes to measure the drill target.".into()
+            };
+            (false, "building".into(), None, reason)
         }
     };
 
@@ -900,7 +960,7 @@ pub fn coach_exercise(
     let safe_base = if base_rate.is_finite() && base_rate >= 0.5 && base_rate <= 2.0 { base_rate } else { 1.0 };
 
     let mut ordered: Vec<&DrillPlayInput> = plays.iter().collect();
-    ordered.sort_by_key(|p| p.played_at_ms);
+    ordered.sort_by_key(|p| (p.played_at_ms, p.play_id));
 
     const WARMUP_GAP_MS: i64 = 45 * 60 * 1000;
     let mut graded: Vec<GradedRep> = Vec::with_capacity(ordered.len());
@@ -930,7 +990,7 @@ pub fn coach_exercise(
     let auto_reps = graded.len();
     let auto_clean = graded.iter().filter(|g| g.clean).count();
     let auto_progress = graded.iter().filter(|g| g.tier == "progress").count();
-    let latest_metric = graded.iter().rev().find_map(|g| g.metric_value);
+    let latest_metric = graded.iter().rev().find_map(|g| g.metric_value).map(shown);
 
     // Detect global offset confound on non-bias drills so we point players to Calibration
     // instead of letting offset-capped accuracy discourage them.
@@ -1052,7 +1112,7 @@ pub fn coach_exercise(
         (
             "start".to_string(),
             format!("Play your first rep at {:.2}x", recommended_rate),
-            format!("Launch the clip in Quaver — your replay will sync and auto-grade against {threshold_label} within seconds."),
+            "Play the drill in Quaver to sync and grade the replay.".into(),
         )
     } else if retest_ready {
         (
@@ -1070,7 +1130,7 @@ pub fn coach_exercise(
         (
             "step_down".to_string(),
             format!("Ease to {:.2}x (−0.05x) for clean control", recommended_rate),
-            format!("{rate_reason}. Target: {threshold_label}."),
+            rate_reason.clone(),
         )
     } else {
         let rem = target_reps.saturating_sub(auto_reps);
@@ -1120,6 +1180,234 @@ mod tests {
     use super::*;
     use crate::analysis::{analyse, synth::session};
     const W: [f32; 6] = [18.0, 43.0, 76.0, 106.0, 127.0, 164.0];
+
+    const DRILLS: [(&str, &str, &str); 11] = [
+        ("bias", "bias_abs", "Absolute median timing error"),
+        ("drift", "drift_abs", "Absolute start-to-end drift"),
+        ("lane:3:spread", "lane:3:spread", "Lane 3 spread"),
+        ("lane:3:bias", "lane:3:bias_abs", "Absolute lane 3 bias vs other lanes"),
+        ("pattern:jacks:spread", "pattern:jacks:spread", "jacks spread"),
+        ("pattern:jacks:miss", "pattern:jacks:miss_rate", "jacks miss rate"),
+        ("density:spread", "density:spread", "Spread increase from low to high density"),
+        ("stamina:spread", "stamina:spread", "Spread increase from first to final third"),
+        ("ln:early_release", "ln:early_release", "Early releases"),
+        ("ln:release_bias", "ln:release_bias_abs", "Absolute median release error"),
+        ("ln:co_hold_same_hand", "ln:co_hold_same_hand", "Same-hand co-hold rate"),
+    ];
+
+    fn replay(events: Vec<AnalysedEvent>) -> DrillPlayInput {
+        DrillPlayInput {
+            play_id: 1, chart_id: 1, chart_label: "Clip".into(), played_at_ms: 1,
+            rate: 1.0, accuracy: 98.0, ended_early: false, is_clip: true,
+            analysis: analyse(&events, 1.0, W), events,
+        }
+    }
+
+    fn co_hold_bucket(n: usize, rate: f64) -> crate::analysis::CoHoldStats {
+        use crate::analysis::{CoHoldBucket, CoHoldStats};
+        CoHoldStats {
+            baseline_tap_dwell_ms: 50.0,
+            baseline_p90_dwell_ms: 60.0,
+            baseline_n: 20,
+            threshold_ms: 120.0,
+            co_onset_same_hand: CoHoldBucket { n, co_hold_rate: rate, ..Default::default() },
+            co_onset_opp_hand: CoHoldBucket::default(),
+            mid_hold_same_hand: CoHoldBucket::default(),
+            mid_hold_opp_hand: CoHoldBucket::default(),
+        }
+    }
+
+    fn set_drill_value(play: &mut DrillPlayInput, metric: &str, value: f64) {
+        let a = &mut play.analysis;
+        match metric {
+            "bias_abs" => a.heads.median = -value,
+            "drift_abs" => a.drift = Some(crate::analysis::Drift {
+                slope_ms_per_min: 0.0, t: 0.0, start_ms: 0.0, end_ms: -value,
+            }),
+            "lane:3:spread" => a.lanes[2].summary.mad = value,
+            "lane:3:bias_abs" => a.lanes[2].bias_vs_rest = Some(Interval {
+                estimate: -value, lo: -value, hi: -value,
+            }),
+            "pattern:jacks:spread" => a.patterns[0].summary.mad = value,
+            "pattern:jacks:miss_rate" => a.patterns[0].miss_rate = value / 100.0,
+            "density:spread" => {
+                a.density[0].summary.mad = 0.0;
+                a.density[1].summary.mad = value;
+            }
+            "stamina:spread" => {
+                a.thirds[0].summary.mad = 0.0;
+                a.thirds.last_mut().unwrap().summary.mad = value;
+            }
+            "ln:early_release" => {
+                a.ln_count = 10_000;
+                a.early_releases = (value * 100.0).round() as usize;
+            }
+            "ln:release_bias_abs" => {
+                a.ln_count = 10;
+                a.early_releases = 0;
+                a.releases.n = 10;
+                a.releases.median = -value;
+            }
+            "ln:co_hold_same_hand" => a.co_hold = Some(co_hold_bucket(4, value / 100.0)),
+            _ => panic!("Missing fixture for {metric}"),
+        }
+    }
+
+    #[test]
+    fn every_drill_compares_at_the_displayed_boundary() {
+        let mut play = replay(session(160, 4, 1, |_, _, _| (0.0, 0.0)));
+        let mut jacks = play.analysis.lanes[2].clone();
+        jacks.key = "pattern:jack".into();
+        jacks.spread_vs_rest = None;
+        play.analysis.patterns = vec![jacks];
+        // Disable the relative pass here so the absolute spread boundaries are exercised.
+        play.analysis.lanes[2].spread_vs_rest = None;
+        play.events.clear();
+        for (_, metric, _) in DRILLS {
+            let baseline = Some(17.0);
+            let (threshold, _) = clean_threshold(metric, baseline);
+            for (delta, clean) in [(-0.01, true), (0.0, true), (0.04, true), (0.1, false)] {
+                let value = threshold + delta;
+                set_drill_value(&mut play, metric, value);
+                let grade = grade_drill_play(&play, metric, baseline);
+                assert_eq!(grade.threshold, Some(threshold));
+                assert!((grade.metric_value.unwrap() - value).abs() < 1e-8, "{metric}");
+                assert_eq!(grade.clean, clean, "{metric}: {value} vs {threshold}: {}", grade.reason);
+                if clean {
+                    assert!(grade.reason.contains("≤"), "{metric}: {}", grade.reason);
+                } else {
+                    assert_eq!(grade.tier, "progress", "{metric}");
+                    assert!(grade.reason.contains("0.1"), "{metric}: {}", grade.reason);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn templates_and_coaching_describe_the_same_metric_and_gates() {
+        for (insight, metric, label) in DRILLS {
+            let template = template_for(insight).unwrap();
+            let default_coaching = coach_exercise(metric, 1.0, 5, None, &[]);
+            let coaching = coach_exercise(metric, 1.0, 5, Some(17.0), &[]);
+            assert_eq!(template.metric_key, metric);
+            assert_eq!(template.target, default_coaching.threshold_label);
+            let unit = if coaching.unit == "%" { "%" } else { " ms" };
+            assert!(coaching.threshold_label.starts_with(&format!("{label} ≤ {:.1}{unit}", coaching.threshold)));
+            assert!(coaching.threshold_label.contains("accuracy ≥ 65.0% and head misses ≤ 15.0%"));
+        }
+        assert_ne!(template_for("lane:3:spread").unwrap().title, template_for("lane:3:bias").unwrap().title);
+        assert_ne!(template_for("pattern:jack:spread").unwrap().title, template_for("pattern:jack:miss").unwrap().title);
+    }
+
+    #[test]
+    fn short_clip_relative_spread_passes_for_lane_and_pattern_with_no_ci() {
+        for n in [40, 64, 96] {
+            let mut events = session(n, 4, 1, |_, _, _| (0.0, 0.0));
+            for (i, ev) in events.iter_mut().enumerate() {
+                let spread = if ev.e.lane == 3 {
+                    ev.tags |= tag::JACK;
+                    20.0
+                } else {
+                    18.0
+                };
+                ev.e.hit_error_ms = Some(if (i / 4) % 2 == 0 { spread / 1.4826 } else { -spread / 1.4826 });
+            }
+            let mut play = replay(events);
+            for (metric, group) in [("lane:3:spread", "lane:3"), ("pattern:jacks:spread", "pattern:jack")] {
+                let g = group_stats(&play.analysis, group).unwrap();
+                assert_eq!(g.n_hits, n / 4);
+                assert!(g.spread_vs_rest.is_none());
+                assert!(g.summary.mad > clean_threshold(metric, None).0);
+                let grade = grade_drill_play(&play, metric, None);
+                assert!(grade.clean && grade.reason.contains("Spread vs rest"), "{metric}: {}", grade.reason);
+                let no_rest = DrillPlayInput { events: Vec::new(), ..play.clone() };
+                assert!(!grade_drill_play(&no_rest, metric, None).clean);
+            }
+            play.analysis.lanes[2].miss_rate = 0.09;
+            play.analysis.patterns.iter_mut().find(|g| g.key == "pattern:jack").unwrap().miss_rate = 0.09;
+            for metric in ["lane:3:spread", "pattern:jack:spread"] {
+                let grade = grade_drill_play(&play, metric, None);
+                let goal = clean_threshold(metric, None).1;
+                assert_eq!(grade.tier, "building");
+                assert!(grade.reason.contains("group misses 9.0% > 8.0%"));
+                assert!(goal.contains("Group misses ≤ 8.0%"));
+            }
+        }
+    }
+
+    #[test]
+    fn short_lane_bias_excludes_the_target_lane() {
+        let mut events = session(20, 2, 1, |_, _, _| (0.0, 0.0));
+        for ev in &mut events {
+            if ev.e.lane == 2 {
+                ev.e.lane = 3;
+                ev.e.hit_error_ms = Some(10.0);
+            }
+        }
+        let play = replay(events);
+        assert_eq!(play.analysis.heads.median, 5.0);
+        assert!(group_stats(&play.analysis, "lane:3").unwrap().bias_vs_rest.is_none());
+        assert_eq!(drill_metric_value(&play, "lane:3:bias_abs"), Some((10.0, 10)));
+    }
+
+    #[test]
+    fn density_drill_measures_short_bins_and_requires_a_comparison() {
+        let mut events = session(24, 4, 1, |_, _, _| (0.0, 0.0));
+        for (i, ev) in events.iter_mut().enumerate() {
+            let spread = if i < 12 { 4.0 } else { 8.0 };
+            ev.e.hit_error_ms = Some(if i % 2 == 0 { spread / 1.4826 } else { -spread / 1.4826 });
+        }
+        let mut play = replay(events);
+        assert!(metric_value(&play.analysis, "density:spread").is_none());
+        assert_eq!(drill_metric_value(&play, "density:spread"), Some((4.0, 12)));
+        assert!(grade_drill_play(&play, "density:spread", None).clean);
+        play.analysis.density.pop();
+        let grade = grade_drill_play(&play, "density:spread", None);
+        assert!(!grade.clean);
+        assert_eq!(grade.metric_value, None);
+        assert!(grade.reason.contains("two density bins"));
+    }
+
+    #[test]
+    fn co_hold_rounding_and_practice_accept_four_onsets() {
+        let mut play = replay(Vec::new());
+        play.analysis.co_hold = Some(co_hold_bucket(4, 0.2004));
+        assert!(metric_value(&play.analysis, "ln:co_hold_same_hand").is_none());
+        let (value, n) = drill_metric_value(&play, "ln:co_hold_same_hand").unwrap();
+        assert_eq!(n, 4);
+        let grade = grade_drill_play(&play, "ln:co_hold_same_hand", Some(30.75));
+        assert!(grade.clean, "{}", grade.reason);
+        assert!(grade.reason.contains("20.0 % ≤ 20.0 %"));
+        let point = MetricPoint { play_id: 1, chart_id: 1, played_at_ms: 1, value, n };
+        let evaluation = evaluate_exercise_full("ln:co_hold_same_hand", &[], &[point], 0, None, false, &[1], Some(2));
+        assert_eq!(evaluation.practice.n_plays, 1);
+        assert_eq!(evaluation.practice.median, Some(value));
+        assert_eq!(evaluation.transfer.n_plays, 0);
+    }
+
+    #[test]
+    fn a_good_metric_cannot_override_completion_accuracy_or_release_gates() {
+        let mut play = replay(Vec::new());
+        set_drill_value(&mut play, "ln:release_bias_abs", 5.0);
+        play.analysis.ln_count = 10;
+        play.analysis.early_releases = 1;
+        assert!(grade_drill_play(&play, "ln:release_bias_abs", None).clean);
+        play.analysis.early_releases = 2;
+        let grade = grade_drill_play(&play, "ln:release_bias_abs", None);
+        assert!(grade.reason.contains("early releases 20.0% > 10.0%"));
+        assert!(!grade.clean);
+        play.accuracy = 64.9;
+        let grade = grade_drill_play(&play, "ln:release_bias_abs", None);
+        assert!(grade.reason.contains("Accuracy 64.9% < 65.0%"));
+        assert!(!grade.clean);
+        let mut high_miss_play = replay(session(40, 4, 1, |_, _, _| (0.0, 0.0)));
+        high_miss_play.analysis.lanes[0].n_miss = 7;
+        assert!(grade_drill_play(&high_miss_play, "bias_abs", None).reason.contains("Head misses 17.5% > 15.0%"));
+        play.ended_early = true;
+        let grade = grade_drill_play(&play, "ln:release_bias_abs", None);
+        assert!(grade.reason.starts_with("Ended early"));
+        assert!(!grade.clean);
+    }
 
     fn rec(id: i64, t: i64, lane3_sd: f64) -> PlayRecord {
         let a = analyse(&session(1200, 4, id as u64, |_, l, _| (0.0, if l == 3 { lane3_sd } else { 10.0 })), 1.0, W);
@@ -1204,6 +1492,7 @@ mod tests {
             accuracy: acc,
             ended_early,
             is_clip: true,
+            events: Vec::new(),
             analysis: analyse(&session(400, 4, id as u64, |_, l, _| (0.0, if l == 3 { lane3_sd } else { 8.0 })), rate, W),
         };
 
@@ -1243,6 +1532,7 @@ mod tests {
             accuracy: acc,
             ended_early: false,
             is_clip: true,
+            events: Vec::new(),
             analysis: analyse(&session(400, 4, id as u64, |_, l, _| (-35.0, if l == 3 { lane3_sd } else { 8.0 })), 0.90, W),
         };
         let o1 = make_offset_play(20, 1000, 32.0, 77.5);

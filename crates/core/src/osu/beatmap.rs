@@ -1,6 +1,6 @@
 //! osu! `.osu` beatmap reader for osu!mania (`Mode: 3`) charts.
 //!
-//! Column = `floor(x * keys / 512)`; hold notes have type bit 128 and their end time as
+//! Column = `floor(x / (512f / keys))`; hold notes have type bit 128 and their end time as
 //! the first `:`-separated value of the sixth field. Converted (non-mania) beatmaps are
 //! rejected: their judgement rules and column generation differ.
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_OSU_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTES: usize = 200_000;
 /// osu! shifts every object in beatmap format versions below 5 by this much (stable/lazer).
-const EARLY_VERSION_TIMING_OFFSET: i32 = 24;
+pub(super) const EARLY_VERSION_TIMING_OFFSET: i32 = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OsuBeatmapMeta {
@@ -21,6 +21,9 @@ pub struct OsuBeatmapMeta {
     pub hp_drain: f64,
     pub audio_lead_in_ms: i32,
     pub preview_time_ms: Option<i32>,
+    /// Exact song-time bounds indexed by the normalized chart note index.
+    #[serde(default)]
+    pub note_times: Vec<(f64, Option<f64>)>,
 }
 
 /// True when the bytes look like an `.osu` file (used to sniff lazer's hashed file store).
@@ -52,7 +55,9 @@ pub fn parse_beatmap(bytes: &[u8]) -> Result<(Chart, OsuBeatmapMeta)> {
     let mut lead_in = 0i32;
     let mut preview = None;
     let mut timing_points = Vec::new();
-    let mut raw_objects: Vec<(f64, i32, u32, Option<i32>)> = Vec::new();
+    let mut raw_objects = Vec::new();
+    let mut slider_multiplier = 1.4f64;
+    let mut slider_timing = Vec::new();
 
     for raw in lines {
         let line = raw.trim();
@@ -80,8 +85,11 @@ pub fn parse_beatmap(bytes: &[u8]) -> Result<(Chart, OsuBeatmapMeta)> {
                     "Version" => version = v.to_string(),
                     "BeatmapID" => map_id = v.parse::<i64>().ok().filter(|&id| id > 0),
                     "BeatmapSetID" => set_id = v.parse::<i64>().ok().filter(|&id| id > 0),
-                    "CircleSize" => cs = v.parse().unwrap_or(cs),
-                    "OverallDifficulty" => od = v.parse().unwrap_or(od),
+                    "CircleSize" => cs = v.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(cs),
+                    "SliderMultiplier" => {
+                        slider_multiplier = v.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(slider_multiplier).clamp(0.4, 3.6)
+                    }
+                    "OverallDifficulty" => od = v.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(od).clamp(0.0, 10.0),
                     "HPDrainRate" => hp = v.parse().unwrap_or(hp),
                     _ => {}
                 }
@@ -100,7 +108,10 @@ pub fn parse_beatmap(bytes: &[u8]) -> Result<(Chart, OsuBeatmapMeta)> {
                 }
                 let (Ok(t), Ok(beat_len)) = (parts[0].trim().parse::<f64>(), parts[1].trim().parse::<f64>()) else { continue };
                 let uninherited = parts.get(6).map(|s| s.trim() != "0").unwrap_or(true);
-                if uninherited && beat_len > 0.0 && t.is_finite() {
+                if t.is_finite() && beat_len.is_finite() {
+                    slider_timing.push((t, beat_len, uninherited));
+                }
+                if uninherited && beat_len > 0.0 && beat_len.is_finite() && t.is_finite() {
                     timing_points.push(TimingPoint { start_ms: t, bpm: 60_000.0 / beat_len });
                 }
             }
@@ -112,50 +123,78 @@ pub fn parse_beatmap(bytes: &[u8]) -> Result<(Chart, OsuBeatmapMeta)> {
                 if parts.len() < 4 {
                     continue;
                 }
-                let (Ok(x), Ok(t), Ok(kind)) = (parts[0].trim().parse::<f64>(), parts[2].trim().parse::<f64>(), parts[3].trim().parse::<u32>()) else {
+                let (Ok(x), Ok(t), Ok(kind)) =
+                    (parts[0].trim().parse::<f32>(), parts[2].trim().parse::<f64>(), parts[3].trim().parse::<u32>())
+                else {
                     continue;
                 };
-                let end = if kind & 128 != 0 {
-                    parts.get(5).and_then(|p| p.split(':').next()).and_then(|e| e.trim().parse::<f64>().ok()).map(|e| e.round() as i32)
+                if !x.is_finite() || !t.is_finite() {
+                    continue;
+                }
+                let end = if kind & 1 != 0 {
+                    ObjectEnd::Tap
+                } else if kind & 2 != 0 {
+                    let spans = parts.get(6).and_then(|p| p.trim().parse::<u32>().ok()).unwrap_or(1).max(1);
+                    let length = parts.get(7).and_then(|p| p.trim().parse::<f64>().ok()).filter(|p| p.is_finite()).unwrap_or(0.0);
+                    ObjectEnd::Slider { spans, length }
+                } else if kind & (8 | 128) != 0 {
+                    let end = parts
+                        .get(5)
+                        .and_then(|p| p.split(':').next())
+                        .and_then(|p| p.trim().parse::<f64>().ok())
+                        .filter(|p| p.is_finite())
+                        .unwrap_or(t);
+                    ObjectEnd::Hold(end.max(t))
                 } else {
-                    None
+                    continue;
                 };
-                raw_objects.push((x, t.round() as i32, kind, end));
+                raw_objects.push((x, t, end));
             }
             _ => {}
         }
     }
 
     if mode != 3 {
-        return Err(Error::Unsupported(format!(
-            "osu! beatmap mode {mode} is not osu!mania; converted beatmaps are not supported"
-        )));
+        return Err(Error::Unsupported(format!("osu! beatmap mode {mode} is not osu!mania; converted beatmaps are not supported")));
     }
-    let keys = cs.round();
-    if !(1.0..=18.0).contains(&keys) {
-        return Err(Error::Format(format!("implausible osu!mania key count {cs}")));
-    }
-    let keys = keys as u8;
-    let shift = if format_version < 5 { EARLY_VERSION_TIMING_OFFSET } else { 0 };
-    let mut notes: Vec<ChartNote> = raw_objects
+    let keys = cs.clamp(1.0, 18.0).round_ties_even() as u8;
+    let shift = if format_version < 5 { EARLY_VERSION_TIMING_OFFSET as f64 } else { 0.0 };
+    slider_timing.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut timing = slider_timing.into_iter().peekable();
+    let (mut beat_len, mut velocity) = (1000.0, 1.0);
+    let column = |x: f32| ((x / (512.0f32 / keys as f32)).floor() as i32).clamp(0, keys as i32 - 1) as u8 + 1;
+    raw_objects.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| column(a.0).cmp(&column(b.0))));
+    let mut note_times = Vec::with_capacity(raw_objects.len());
+    let notes = raw_objects
         .into_iter()
-        .map(|(x, t, _, end)| {
-            let col = ((x * keys as f64 / 512.0).floor() as i64).clamp(0, keys as i64 - 1) as u8;
-            ChartNote {
-                index: 0,
-                start_ms: t + shift,
-                end_ms: end.map(|e| e + shift).filter(|&e| e > t + shift),
-                lane: col + 1,
-                is_mine: false,
+        .enumerate()
+        .map(|(index, (x, start, end))| {
+            while timing.peek().is_some_and(|point| point.0 <= start) {
+                let (_, len, uninherited) = timing.next().unwrap();
+                if uninherited {
+                    if len > 0.0 {
+                        beat_len = len;
+                    }
+                    velocity = 1.0;
+                } else {
+                    velocity = if len < 0.0 { 100.0 / (-len).clamp(10.0, 1000.0) } else { 1.0 };
+                }
             }
+            let end = match end {
+                ObjectEnd::Tap => None,
+                ObjectEnd::Hold(end) => Some(end),
+                ObjectEnd::Slider { spans, length } => {
+                    Some(start + beat_len * length.max(0.0) * spans as f64 / (100.0 * slider_multiplier * velocity))
+                }
+            };
+            let start = start + shift;
+            let end = end.map(|end| end + shift);
+            note_times.push((start, end));
+            ChartNote { index, start_ms: start.round() as i32, end_ms: end.map(|end| end.round() as i32), lane: column(x), is_mine: false }
         })
         .collect();
-    notes.sort_by_key(|n| (n.start_ms, n.lane));
-    for (i, n) in notes.iter_mut().enumerate() {
-        n.index = i;
-    }
     for p in &mut timing_points {
-        p.start_ms += shift as f64;
+        p.start_ms += shift;
     }
     let pick = |plain: String, unicode: String| if plain.is_empty() { unicode } else { plain };
     let chart = Chart {
@@ -176,8 +215,21 @@ pub fn parse_beatmap(bytes: &[u8]) -> Result<(Chart, OsuBeatmapMeta)> {
     };
     Ok((
         chart,
-        OsuBeatmapMeta { format_version, overall_difficulty: od, hp_drain: hp, audio_lead_in_ms: lead_in, preview_time_ms: preview },
+        OsuBeatmapMeta {
+            format_version,
+            overall_difficulty: od,
+            hp_drain: hp,
+            audio_lead_in_ms: lead_in,
+            preview_time_ms: preview,
+            note_times,
+        },
     ))
+}
+
+enum ObjectEnd {
+    Tap,
+    Hold(f64),
+    Slider { spans: u32, length: f64 },
 }
 
 /// Fixture builder: a minimal osu!mania `.osu` (lane, start, optional end) for tests.
@@ -216,6 +268,29 @@ mod tests {
         assert_eq!(chart.notes[1].end_ms, Some(1600));
         assert_eq!(chart.hash, md5_hex(text.as_bytes()));
         assert!((chart.dominant_bpm() - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn native_objects_keep_duration_and_clamp_difficulty() {
+        let mut map = sample_osu(4, 12.0, &[]).replace("CircleSize:4", "CircleSize:4.5");
+        map.push_str("256,192,1000.25,128,0,1000.25:0:0:0:0:\n");
+        map.push_str("256,192,2000,8,0,2500\n");
+        map.push_str("256,192,3000,2,0,L|356:192,2,140\n");
+        map.push_str("256,192,4500,129,0,5000:0:0:0:0:\n");
+        let (chart, meta) = parse_beatmap(map.as_bytes()).unwrap();
+        assert_eq!(chart.key_count, 4);
+        assert_eq!(meta.overall_difficulty, 10.0);
+        assert_eq!(meta.note_times[0], (1000.25, Some(1000.25)));
+        assert_eq!(chart.notes.iter().map(|n| n.end_ms).collect::<Vec<_>>(), [Some(1000), Some(2500), Some(4000), None]);
+    }
+
+    #[test]
+    fn native_columns_are_computed_at_single_precision() {
+        let mut map = sample_osu(3, -1.0, &[]);
+        map.push_str("170.666665,192,1000,1,0,0:0:0:0:\n");
+        let (chart, meta) = parse_beatmap(map.as_bytes()).unwrap();
+        assert_eq!(chart.notes[0].lane, 2);
+        assert_eq!(meta.overall_difficulty, 0.0);
     }
 
     #[test]

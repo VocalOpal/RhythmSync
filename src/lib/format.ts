@@ -1,17 +1,10 @@
+import { JUDGEMENT_LABEL, type GameId, type Judgement } from "./api.ts";
+
 const dateFmt = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const dateTimeFmt = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 
 export const fmtDate = (ms: number) => dateFmt.format(new Date(ms));
 export const fmtDateTime = (ms: number) => dateTimeFmt.format(new Date(ms));
-
-export function fmtAgo(ms: number): string {
-  const d = (Date.now() - ms) / 1000;
-  if (d < 90) return "just now";
-  if (d < 3600) return `${Math.round(d / 60)} min ago`;
-  if (d < 86400) return `${Math.round(d / 3600)} h ago`;
-  if (d < 86400 * 14) return `${Math.round(d / 86400)} days ago`;
-  return fmtDate(ms);
-}
 
 /** Signed milliseconds, e.g. "+4.2 ms". Normalizes "-0.0 ms" to "0.0 ms". */
 export function fmtMs(v: number | null | undefined, digits = 1, sign = true): string {
@@ -40,7 +33,7 @@ export function parseLocalDateEnd(ymd: string): number | null {
 /**
  * Adaptive Challenge-Point rate guidance (~85% optimal error-rate scaling):
  * - 2+ consecutive clean reps -> +0.05x
- * - 3+ consecutive rough reps -> -0.05x
+ * - 2+ consecutive rough reps -> -0.05x
  * - otherwise hold current rate.
  * `attempts` is newest-first (as returned by `list_exercises`).
  */
@@ -70,7 +63,7 @@ export function suggestNextRate(
       reason: delta > 0 ? `${cleanStreak} clean in a row — try ${next.toFixed(2)}x (+0.05x)` : "Already at 2.00x max rate",
     };
   }
-  if (roughStreak >= 3) {
+  if (roughStreak >= 2) {
     const next = roundStep(safeBase - 0.05);
     const delta = Math.round((next - safeBase) * 100) / 100;
     return {
@@ -99,6 +92,14 @@ export const fmtCi = (ci: { lo: number; hi: number } | null | undefined, unit = 
 
 export const GAME_LABEL: Record<string, string> = { quaver: "Quaver", osu_mania: "osu!mania" };
 export const isOsu = (game: string | null | undefined) => game === "osu_mania";
+
+const OSU_JUDGEMENT_LABEL: Record<Judgement, string> = {
+  marv: "MAX", perf: "300", great: "200", good: "100", okay: "50", miss: "Miss",
+};
+
+export function judgementLabel(j: Judgement, game?: GameId | null): string {
+  return (isOsu(game) ? OSU_JUDGEMENT_LABEL : JUDGEMENT_LABEL)[j];
+}
 
 export const STATUS_LABEL: Record<string, string> = {
   verified: "Verified",

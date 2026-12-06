@@ -10,12 +10,14 @@ import { QuaverSettingPrompt, type PendingSettingConflict } from "../components/
 import {
   CiTrack,
   Cover,
+  DisclosureLayer,
   Empty,
   ErrorNote,
   Grade,
   InsightView,
   JudgementBar,
   KindTag,
+  LaneRhythmColumns,
   Loading,
   SignedTimingGauge,
   Status,
@@ -25,7 +27,7 @@ import {
   useNav,
   type SessionTab,
 } from "../components/ui";
-import { api, JUDGEMENTS, type GroupStats, type SessionDetail } from "../lib/api";
+import { api, JUDGEMENTS, type GameId, type GroupStats, type SessionDetail } from "../lib/api";
 import {
   buildHandComparison,
   buildMainFinding,
@@ -37,25 +39,23 @@ import {
 } from "../lib/coach";
 import { fmtCi, fmtDateTime, fmtMs, fmtNum, fmtPct, fmtTime, isOsu, STATUS_HELP } from "../lib/format";
 
-type TechPane = "summary" | "patterns" | "sections" | "metadata";
-
 export function Session({ id }: { id: number | null }) {
   const nav = useNav();
   if (id == null) {
     return (
-      <div className="page-inner">
+      <div className="page-editorial">
         <div className="page-header">
           <div className="page-header-copy">
             <h1 className="page-title">Analysis</h1>
-            <p className="page-sub">Select a play from your Library to review timing bias, inspect Replay Studio, or check pattern statistics.</p>
+            <p className="page-sub">Select a play from Plays to review its timing, compare hands, or inspect Replay Studio.</p>
           </div>
           <div className="page-header-actions">
-            <button type="button" className="btn primary" onClick={() => nav.go("library")}>Open Library</button>
+            <button type="button" className="btn primary" onClick={() => nav.go("library")}>Browse Plays</button>
           </div>
         </div>
         <div className="card">
           <Empty title="No play selected" compact>
-            <button type="button" className="btn" style={{ marginTop: 10 }} onClick={() => nav.go("library")}>Browse plays in Library</button>
+            <button type="button" className="btn" style={{ marginTop: 10 }} onClick={() => nav.go("library")}>Open Plays</button>
           </Empty>
         </div>
       </div>
@@ -108,7 +108,6 @@ function SessionView({
     hardestSection ? { startMs: Math.max(0, hardestSection.start_ms - 2000), endMs: hardestSection.end_ms + 4000 } : null,
   );
   const [filter, setFilter] = useState<TimelineFilter>({ heads: true, releases: true, lane: null, tagBit: null, onlyMisses: false });
-  const [techPane, setTechPane] = useState<TechPane>("summary");
   const [tags, setTags] = useState(play.tags);
   const [fpsConflict, setFpsConflict] = useState<PendingSettingConflict | null>(null);
   const [clipping, setClipping] = useState(false);
@@ -224,85 +223,127 @@ function SessionView({
     [play, a, hardestSection, rate, d.timing_baseline],
   );
   const populations = useMemo(() => (a ? summarizePopulations(play, a) : null), [play, a]);
+  const keyCount = chart?.key_count ?? play.key_count;
   const handComparison = useMemo(
-    () => (a ? buildHandComparison(a, ev, chart?.key_count ?? play.key_count ?? 4, laneKeys, d.pattern_rules) : null),
-    [a, ev, chart?.key_count, play.key_count, laneKeys, d.pattern_rules],
+    () => (a ? buildHandComparison(a, ev, keyCount, laneKeys, d.pattern_rules) : null),
+    [a, ev, keyCount, laneKeys, d.pattern_rules],
   );
 
   const tab = nav.sessionTab;
   const subItems: { id: SessionTab; label: string }[] = [
-    { id: "review", label: "Review" },
+    { id: "review", label: "Play Review" },
     { id: "hands", label: "Hands" },
     { id: "replay", label: "Replay Studio" },
     { id: "technical", label: "Technical" },
   ];
 
-  return (
-    <div className={`page-inner ${tab === "replay" ? "wide" : ""}`}>
-      {/* Compact Song Header with plain single-line metadata */}
-      <header className="session-header">
-        <Cover play={play} size={56} />
-        <div style={{ flex: 1, minWidth: 220 }}>
-          <div className="row" style={{ gap: 8, marginBottom: 4 }}>
-            <button type="button" className="btn ghost small" style={{ marginLeft: -10, paddingInline: 6 }} onClick={() => nav.go("library")}>
-              <IBack /> Library
-            </button>
-            <Status s={play.status} />
-            <Grade g={play.grade} />
-          </div>
-          <h1 className="session-title">{play.title}</h1>
-          <div className="meta-line" style={{ marginTop: 4 }}>
-            <span>{play.artist}</span>
-            <span className="sep">·</span>
-            <span>{play.key_count ?? "?"}K {play.difficulty_name}</span>
-            {chart && (
-              <>
-                <span className="sep">·</span>
-                <span className="mono">{fmtNum(chart.dominant_bpm, 0)} BPM</span>
-              </>
-            )}
-            {play.rate !== 1 && (
-              <>
-                <span className="sep">·</span>
-                <span className="mono">{play.rate}×</span>
-              </>
-            )}
-            {a?.map_dna && (
-              <>
-                <span className="sep">·</span>
-                <span title={a.map_dna.summary}>
-                  {a.map_dna.primary_style}{a.map_dna.secondary_style ? ` / ${a.map_dna.secondary_style}` : ""}
-                </span>
-              </>
-            )}
-            <span className="sep">·</span>
-            <span>{fmtDateTime(play.played_at)}</span>
-            {play.game_offset_ms != null && (
-              <>
-                <span className="sep">·</span>
-                <span className="mono">Offset {play.game_offset_ms} ms</span>
-              </>
-            )}
-          </div>
-        </div>
-        <div className="page-header-actions">
-          {tab !== "replay" && ev.length > 0 && (
-            <button type="button" className="btn primary small" onClick={() => nav.setSessionTab("replay")}>
-              <IPlay /> Inspect in Replay
-            </button>
-          )}
-          {!isOsu(play.game) && (
-            <button type="button" className="btn small" onClick={() => void launchSong()}>Play in Quaver</button>
-          )}
-        </div>
-      </header>
+  // Contextual Strava-style comparison note derived strictly from timing_baseline.
+  const contextNote = useMemo(() => {
+    const tb = d.timing_baseline;
+    if (!tb || tb.n_charts < 3) return null;
+    if (tb.verdict === "map" && tb.chart_vs_player_ms != null) {
+      return `Unusual for you: ${fmtMs(tb.chart_vs_player_ms)} off your usual timing across ${tb.n_charts} other charts (likely map timing).`;
+    }
+    if (tb.verdict === "player") {
+      return `Consistent with your usual timing across ${tb.n_charts} other charts (${fmtMs(tb.player_median_ms)} median).`;
+    }
+    return `Compared against ${tb.n_charts} other charts (${fmtMs(tb.player_median_ms)} usual median).`;
+  }, [d.timing_baseline]);
 
-      <SubNav
-        items={subItems}
-        active={tab}
-        onSelect={nav.setSessionTab}
-        label="Analysis views"
-      />
+  const containerClass = tab === "replay" ? "page-inner wide" : "page-editorial";
+
+  return (
+    <div className={containerClass}>
+      {/* Receding song header: ultra-compact in Replay Studio workstation mode */}
+      {tab === "replay" ? (
+        <div className="row wrap" style={{ justifyContent: "space-between", gap: 10, marginBottom: 8 }}>
+          <div className="row" style={{ gap: 10, minWidth: 0 }}>
+            <Cover play={play} size={32} />
+            <div style={{ minWidth: 0 }}>
+              <div className="row" style={{ gap: 6 }}>
+                <strong className="ellipsis" style={{ fontSize: 14.5 }}>{play.title}</strong>
+                <Grade g={play.grade} />
+                <span className="mono xs faint">{play.accuracy.toFixed(2)}%</span>
+                {a && <span className="mono xs faint">· {fmtMs(a.heads.median)}</span>}
+              </div>
+              <div className="faint xs ellipsis">
+                {play.artist} · {play.difficulty_name}
+                {play.rate !== 1 ? ` · ${play.rate}×` : ""}
+              </div>
+            </div>
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <SubNav items={subItems} active={tab} onSelect={nav.setSessionTab} label="Analysis views" />
+          </div>
+        </div>
+      ) : (
+        <>
+          <header className="session-header">
+            <Cover play={play} size={52} />
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div className="row" style={{ gap: 8, marginBottom: 4 }}>
+                <button type="button" className="btn ghost small" style={{ marginLeft: -10, paddingInline: 6 }} onClick={() => nav.go("library")}>
+                  <IBack /> Plays
+                </button>
+                <Status s={play.status} />
+                <Grade g={play.grade} />
+              </div>
+              <h1 className="session-title">{play.title}</h1>
+              <div className="meta-line" style={{ marginTop: 4 }}>
+                <span>{play.artist}</span>
+                <span className="sep">·</span>
+                {keyCount ? <span className="kind-tag mono">{keyCount}K</span> : null}
+                <span>{play.difficulty_name}</span>
+                {chart && (
+                  <>
+                    <span className="sep">·</span>
+                    <span className="mono">{fmtNum(chart.dominant_bpm, 0)} BPM</span>
+                  </>
+                )}
+                {play.rate !== 1 && (
+                  <>
+                    <span className="sep">·</span>
+                    <span className="mono">{play.rate}×</span>
+                  </>
+                )}
+                {a?.map_dna && (
+                  <>
+                    <span className="sep">·</span>
+                    <span title={a.map_dna.summary}>
+                      {a.map_dna.primary_style}{a.map_dna.secondary_style ? ` / ${a.map_dna.secondary_style}` : ""}
+                    </span>
+                  </>
+                )}
+                <span className="sep">·</span>
+                <span>{fmtDateTime(play.played_at)}</span>
+                {play.game_offset_ms != null && (
+                  <>
+                    <span className="sep">·</span>
+                    <span className="mono">Offset {play.game_offset_ms} ms</span>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="page-header-actions">
+              {ev.length > 0 && (
+                <button type="button" className="btn primary small" onClick={() => nav.setSessionTab("replay")}>
+                  <IPlay /> Replay Studio
+                </button>
+              )}
+              {!isOsu(play.game) && (
+                <button type="button" className="btn small" onClick={() => void launchSong()}>Play in Quaver</button>
+              )}
+            </div>
+          </header>
+
+          <SubNav
+            items={subItems}
+            active={tab}
+            onSelect={nav.setSessionTab}
+            label="Analysis views"
+          />
+        </>
+      )}
 
       {/* Actionable Timing Clock / Input Quantisation Alert */}
       {gridDiag && gridDiag.showBanner && (
@@ -346,44 +387,15 @@ function SessionView({
         </div>
       ) : tab === "review" ? (
         /* ================================================================
-           VIEW 1: PERFORMANCE REVIEW (Glanceable Telemetry -> Narrative -> Details)
+           VIEW 1: PLAY REVIEW — Editorial Report (Understand -> Explore -> Investigate)
+           Budget: One main finding + one dominant visualisation first,
+           actionable next steps second, deeper statistical evidence on demand.
            ================================================================ */
         <div>
-          {/* 4-reading Telemetry Strip + Judgement Bar */}
-          <section className="band" style={{ marginBottom: 18 }} aria-label="Session measurements">
-            <TelemetryStrip
-              items={[
-                {
-                  label: "Accuracy",
-                  value: `${play.accuracy.toFixed(2)}%`,
-                  sub: `${play.max_combo}× max combo · MA ${maRatioText}`,
-                },
-                {
-                  label: "Timing bias",
-                  value: <SignedTimingGauge value={a.heads.median} ci={a.head_median_ci} span={40} width={116} />,
-                  sub: a.head_median_ci ? fmtCi(a.head_median_ci) : `n = ${a.heads.n.toLocaleString()} note heads`,
-                },
-                {
-                  label: "Spread (MAD)",
-                  value: `${fmtNum(a.heads.mad)} ms`,
-                  sub: urVal != null ? `UR ${fmtNum(urVal, 1)} · ${a.heads.n.toLocaleString()} heads` : `${a.heads.n.toLocaleString()} heads`,
-                },
-                {
-                  label: "Misses",
-                  value: String(totalMisses),
-                  tone: totalMisses === 0 ? "good" : totalMisses > 10 ? "bad" : "default",
-                  sub: `${totalJudged.toLocaleString()} total judgements`,
-                },
-              ]}
-            />
-            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-              <JudgementBar counts={play.counts} />
-            </div>
-          </section>
-
-          <section className="review-top">
-            {/* Left: Main Finding + Simulated Centred Timing */}
-            <div>
+          {/* LEVEL 1 (UNDERSTAND) + ONE DOMINANT VISUALISATION */}
+          <section className="editorial-hero" aria-label="Primary performance finding">
+            <div className="editorial-finding">
+              {contextNote && <div className="editorial-context-pill">{contextNote}</div>}
               {mainFinding && (
                 <>
                   <div className="meta-line">
@@ -398,7 +410,7 @@ function SessionView({
                   </h2>
                   <p className="finding-body">{mainFinding.body}</p>
                   {mainFinding.causeNote && (
-                    <p className="faint xs" style={{ marginTop: 8, lineHeight: 1.45 }}>{mainFinding.causeNote}</p>
+                    <p className="faint xs" style={{ marginTop: 8, lineHeight: 1.5 }}>{mainFinding.causeNote}</p>
                   )}
 
                   {a.accuracy_breakdown && a.accuracy_breakdown.centered_accuracy > a.accuracy_breakdown.actual_accuracy + 1.0 && (
@@ -427,7 +439,7 @@ function SessionView({
                     </>
                   )}
 
-                  <div className="row wrap" style={{ marginTop: 14, gap: 8 }}>
+                  <div className="row wrap" style={{ marginTop: 16, gap: 8 }}>
                     {mainFinding.primaryAction === "calibration" && (
                       <button type="button" className="btn primary small" onClick={() => nav.go("calibration", undefined, "offset")}>
                         {mainFinding.primaryLabel} <IArrow />
@@ -446,253 +458,55 @@ function SessionView({
                       </button>
                     )}
                     <button type="button" className="btn small" onClick={() => nav.setSessionTab("replay")}>
-                      <IPlay /> Explore in Replay Studio
+                      <IPlay /> Open in Replay Studio
                     </button>
+                    {handComparison && (
+                      <button type="button" className="btn ghost small" onClick={() => nav.setSessionTab("hands")}>
+                        Compare hands
+                      </button>
+                    )}
                   </div>
                 </>
               )}
             </div>
 
-            {/* Centre: Timing Distribution Histogram */}
-            <div className="band">
-              <div className="section-head">
+            {/* Dominant Visual: Timing Distribution + Essential Play Readout */}
+            <div className="editorial-visual">
+              <div className="section-head" style={{ marginBottom: 8 }}>
                 <h3>Timing distribution</h3>
                 <span className="grow" />
-                <span className="faint xs mono">n = {a.heads.n.toLocaleString()} note heads</span>
+                <span className="faint xs mono">n = {a.heads.n.toLocaleString()} hits</span>
               </div>
-              <ErrorHistogram h={a.head_histogram} windows={windows} median={a.heads.median} rate={rate} height={192} />
+              <ErrorHistogram h={a.head_histogram} windows={windows} median={a.heads.median} rate={rate} height={208} />
               <div className="legend" style={{ marginTop: 8 }}>
-                <span><i style={{ background: "var(--pink)" }} />Your median ({fmtMs(a.heads.median)})</span>
-                <span><i style={{ background: "rgba(238,234,243,0.45)" }} />Zero error</span>
+                <span><i style={{ background: "var(--pink)" }} />Median ({fmtMs(a.heads.median)})</span>
+                <span><i style={{ background: "rgba(238,234,243,0.45)" }} />0 ms</span>
                 <span className="spacer" />
-                <span className="faint xs">Shaded bands = Quaver windows</span>
+                <span className="faint xs">Shaded = judge windows</span>
               </div>
-            </div>
-
-            {/* Right: Accuracy Attribution */}
-            <div className="band">
-              <div className="section-head">
-                <h3>Accuracy loss drivers</h3>
-                <span className="grow" />
-                <span className="faint xs">percentage points</span>
+              <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+                <TelemetryStrip
+                  compact
+                  items={[
+                    { label: "Accuracy", value: `${play.accuracy.toFixed(2)}%`, sub: `MA ${maRatioText}` },
+                    { label: "Spread (MAD)", value: `${fmtNum(a.heads.mad)} ms`, sub: urVal != null ? `UR ${fmtNum(urVal, 1)}` : undefined },
+                    { label: "Misses", value: String(totalMisses), tone: totalMisses === 0 ? "good" : totalMisses > 10 ? "bad" : "default", sub: `${totalJudged.toLocaleString()} judged` },
+                  ]}
+                />
               </div>
-              {a.accuracy_breakdown && 100 - a.accuracy_breakdown.actual_accuracy >= 0.2 ? (
-                <div className="stack" style={{ gap: 12 }}>
-                  {(() => {
-                    const ab = a.accuracy_breakdown!;
-                    const maxLoss = Math.max(0.1, ab.loss_from_bias, ab.loss_from_spread, ab.loss_from_misses);
-                    const rows = [
-                      { label: "Early/late timing bias", pp: ab.loss_from_bias, color: "var(--violet)" },
-                      { label: "Timing inconsistency", pp: ab.loss_from_spread, color: "var(--amber)" },
-                      { label: `Missed notes (${ab.counts[5]})`, pp: ab.loss_from_misses, color: "var(--red)" },
-                    ].sort((x, y) => y.pp - x.pp);
-                    return rows.map((r) => (
-                      <div key={r.label} className="attr-row">
-                        <div className="row small" style={{ justifyContent: "space-between" }}>
-                          <span className="muted">{r.label}</span>
-                          <span className="mono" style={{ fontWeight: 600 }}>−{r.pp.toFixed(1)} pp</span>
-                        </div>
-                        <div className="attr-track">
-                          <i style={{ width: `${Math.min(100, (r.pp / maxLoss) * 100)}%`, background: r.color }} />
-                        </div>
-                      </div>
-                    ));
-                  })()}
-                  <div className="faint xs" style={{ lineHeight: 1.45 }}>
-                    {a.accuracy_breakdown.takeaway}
-                  </div>
-                </div>
-              ) : (
-                <div className="muted small">Minimal accuracy loss in this play.</div>
-              )}
+              <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
+                <JudgementBar counts={play.counts} game={play.game} compact />
+              </div>
             </div>
           </section>
 
-          {/* Compact Prediction vs Reality Comparison Band */}
-          {d.prediction_comparison && (() => {
-            const cmp = d.prediction_comparison!;
-            const rep = cmp.report;
-            return (
-              <section className="open-section" aria-label="Prediction vs reality">
-                <div className="section-head" style={{ marginBottom: 6 }}>
-                  <h3>Prediction vs reality</h3>
-                  <span className="faint xs">{rep.source === "prospective" ? "Pre-play forecast" : "Out-of-sample forecast"}{rep.is_unfamiliar ? " · Unfamiliar chart" : ""}</span>
-                  <span className="grow" />
-                  <span className={`zone-pill ${cmp.prediction.zone}`}>{cmp.prediction.zone.replace("_", " ")}</span>
-                </div>
-                <p className="muted small" style={{ margin: "0 0 10px", lineHeight: 1.5 }}>{rep.headline}</p>
-                <div className="pred-compare-grid">
-                  {rep.metrics.map((m) => (
-                    <div key={m.key} className={`pred-metric-tile ${m.tone}`}>
-                      <div className="pm-label">{m.label}</div>
-                      <div className="pm-actual mono">{m.actual_text}</div>
-                      <div className="pm-pred mono">Pred {m.predicted_text} · {m.delta_text}</div>
-                    </div>
-                  ))}
-                </div>
-                <div className="pred-learned">
-                  <strong>What RhythmSync learned:</strong> {rep.what_system_learned}
-                </div>
-                {(rep.hypotheses.length > 0 || rep.section_comparisons.length > 0) && (
-                  <details style={{ marginTop: 10 }}>
-                    <summary className="small muted" style={{ cursor: "pointer" }}>
-                      Discrepancy hypotheses &amp; section-by-section comparison
-                      {rep.section_correlation != null && ` (section match r = ${rep.section_correlation.toFixed(2)})`}
-                    </summary>
-                    <div className="stack" style={{ gap: 10, marginTop: 10 }}>
-                      {rep.hypotheses.length > 0 && (
-                        <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 6 }}>
-                          {rep.hypotheses.map((h) => (
-                            <li key={h.key} className="small" style={{ lineHeight: 1.45 }}>
-                              <strong>{h.title}</strong> <KindTag k={h.evidence_level} /> — <span className="muted">{h.detail}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {rep.section_comparisons.length > 0 && (
-                        <table className="table">
-                          <thead>
-                            <tr>
-                              <th>Section</th><th className="r">NPS</th><th className="r">Pred acc</th><th className="r">Actual acc</th>
-                              <th className="r">Pred MAD</th><th className="r">Actual MAD</th><th className="r">Misses (pred / act)</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {rep.section_comparisons.map((sc) => (
-                              <tr key={sc.start_ms}>
-                                <td className="mono">{fmtTime(sc.start_ms, rate)}–{fmtTime(sc.end_ms, rate)}</td>
-                                <td className="r mono">{sc.nps.toFixed(1)}</td>
-                                <td className="r mono faint">{sc.predicted_raw_acc.toFixed(1)}%</td>
-                                <td className="r mono">{sc.actual_raw_acc.toFixed(1)}%</td>
-                                <td className="r mono faint">{sc.predicted_mad_ms.toFixed(0)} ms</td>
-                                <td className="r mono">{Number.isFinite(sc.actual_mad_ms) ? `${sc.actual_mad_ms.toFixed(0)} ms` : "—"}</td>
-                                <td className="r mono">{sc.predicted_misses.toFixed(1)} / {sc.actual_misses}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      )}
-                    </div>
-                  </details>
-                )}
-              </section>
-            );
-          })()}
-
-          {/* Compact Synchronised Replay Overview Strip */}
-          <CompactReplayStrip
-            events={ev}
-            rate={rate}
-            playheadMs={playheadMs}
-            selection={selection}
-            onPlayheadChange={setPlayheadMs}
-            onOpenStudio={() => nav.setSessionTab("replay")}
-            onPractiseSection={
-              !isOsu(play.game) && play.chart_id && (selection || hardestSection)
-                ? () => {
-                    const s = selection ?? {
-                      startMs: Math.max(0, hardestSection!.start_ms - 3000),
-                      endMs: hardestSection!.end_ms + 5000,
-                    };
-                    void clipSection(s.startMs, s.endMs, `Section ${fmtTime(s.startMs, rate)}`);
-                  }
-                : undefined
-            }
-            clipping={clipping}
-          />
-
-          {/* Bottom 3-Column Row: Chart Fingerprint · Key Metrics · Next Steps */}
-          <section className="review-bottom" style={{ borderTop: "1px solid var(--line)" }}>
-            <div>
-              {a.map_dna ? (
-                <ChartFingerprint
-                  dna={a.map_dna}
-                  patternRules={d.pattern_rules}
-                  activeTagBit={filter.tagBit}
-                  keyCount={play.key_count}
-                  bpm={chart?.dominant_bpm ?? null}
-                  onSelectPattern={(bit) => focusPatternInStudio(bit)}
-                />
-              ) : (
-                <div className="muted small">Chart pattern fingerprint unavailable for this play.</div>
-              )}
-
-              {a.accuracy_breakdown && (a.accuracy_breakdown.costliest_patterns.length > 0 || a.accuracy_breakdown.strongest_patterns.length > 0) && (
-                <div className="stack" style={{ gap: 7, marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-                  {a.accuracy_breakdown.costliest_patterns.length > 0 && (
-                    <div className="row wrap" style={{ gap: 6 }}>
-                      <span className="faint xs" style={{ minWidth: 58 }}>Costliest</span>
-                      {a.accuracy_breakdown.costliest_patterns.map((p) => (
-                        <button
-                          key={p.key}
-                          type="button"
-                          className="chip"
-                          style={{ borderColor: "rgba(230,134,146,0.34)", color: "var(--red)" }}
-                          onClick={() => focusPatternInStudio(p.tag_bit)}
-                          title={`${p.label}: ${p.accuracy.toFixed(1)}% acc, −${p.acc_loss_pts.toFixed(1)} pp impact — inspect in Replay Studio`}
-                        >
-                          {p.label} <span className="mono">{p.accuracy.toFixed(0)}%</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {a.accuracy_breakdown.strongest_patterns.length > 0 && (
-                    <div className="row wrap" style={{ gap: 6 }}>
-                      <span className="faint xs" style={{ minWidth: 58 }}>Strongest</span>
-                      {a.accuracy_breakdown.strongest_patterns.map((p) => (
-                        <button
-                          key={p.key}
-                          type="button"
-                          className="chip"
-                          style={{ borderColor: "rgba(143,209,166,0.32)", color: "var(--green)" }}
-                          onClick={() => focusPatternInStudio(p.tag_bit)}
-                          title={`${p.label}: ${p.accuracy.toFixed(1)}% acc — inspect in Replay Studio`}
-                        >
-                          {p.label} <span className="mono">{p.accuracy.toFixed(0)}%</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div>
+          {/* LEVEL 2 (EXPLORE): Actionable Next Steps + Loss Drivers & Replay Overview */}
+          <section className="editorial-explore-grid" aria-label="Explore next steps and breakdown">
+            <div className="band">
               <div className="section-head">
-                <h3>Key metrics</h3>
+                <h3>Recommended next steps</h3>
                 <span className="grow" />
-                <button type="button" className="btn ghost small" onClick={() => nav.setSessionTab("technical")}>
-                  Technical <IArrow />
-                </button>
-              </div>
-              <div className="kv-list">
-                {plainMetrics.map((m) => (
-                  <div key={m.key} className="kv-row" title={m.technicalTooltip}>
-                    <div>
-                      <span className="kv-label">{m.label}</span>
-                      <span className="kv-sub">{m.plainStatus}</span>
-                    </div>
-                    <span
-                      className="kv-val"
-                      style={{
-                        color:
-                          m.tone === "warn" ? "var(--pink)" :
-                          m.tone === "good" ? "var(--green)" :
-                          m.tone === "accent" ? "var(--violet)" : "var(--text)",
-                      }}
-                    >
-                      {m.value}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="section-head">
-                <h3>Next steps</h3>
-                <span className="grow" />
-                <span className="faint xs">Targeted actions</span>
+                <span className="faint xs">Direct routes</span>
               </div>
               <div className="stack" style={{ gap: 8 }}>
                 {nextSteps.map((step, i) => (
@@ -723,11 +537,233 @@ function SessionView({
                 ))}
               </div>
             </div>
+
+            <div className="band">
+              <div className="section-head">
+                <h3>What cost accuracy</h3>
+                <span className="grow" />
+                <span className="faint xs">percentage points</span>
+              </div>
+              {a.accuracy_breakdown && 100 - a.accuracy_breakdown.actual_accuracy >= 0.2 ? (
+                <div className="stack" style={{ gap: 11 }}>
+                  {(() => {
+                    const ab = a.accuracy_breakdown!;
+                    const maxLoss = Math.max(0.1, ab.loss_from_bias, ab.loss_from_spread, ab.loss_from_misses);
+                    const rows = [
+                      { label: "Early/late timing bias", pp: ab.loss_from_bias, color: "var(--violet)" },
+                      { label: "Timing inconsistency", pp: ab.loss_from_spread, color: "var(--amber)" },
+                      { label: `Missed notes (${ab.counts[5]})`, pp: ab.loss_from_misses, color: "var(--red)" },
+                    ].sort((x, y) => y.pp - x.pp);
+                    return rows.map((r) => (
+                      <div key={r.label} className="attr-row">
+                        <div className="row small" style={{ justifyContent: "space-between" }}>
+                          <span className="muted">{r.label}</span>
+                          <span className="mono" style={{ fontWeight: 600 }}>−{r.pp.toFixed(1)} pp</span>
+                        </div>
+                        <div className="attr-track">
+                          <i style={{ width: `${Math.min(100, (r.pp / maxLoss) * 100)}%`, background: r.color }} />
+                        </div>
+                      </div>
+                    ));
+                  })()}
+                  <div className="faint xs" style={{ lineHeight: 1.45 }}>
+                    {a.accuracy_breakdown.takeaway}
+                  </div>
+                </div>
+              ) : (
+                <div className="muted small">Minimal accuracy loss in this play.</div>
+              )}
+
+              {a.accuracy_breakdown && (a.accuracy_breakdown.costliest_patterns.length > 0 || a.accuracy_breakdown.strongest_patterns.length > 0) && (
+                <div className="stack" style={{ gap: 7, marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+                  {a.accuracy_breakdown.costliest_patterns.length > 0 && (
+                    <div className="row wrap" style={{ gap: 6 }}>
+                      <span className="faint xs" style={{ minWidth: 58 }}>Costliest</span>
+                      {a.accuracy_breakdown.costliest_patterns.map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          className="chip"
+                          style={{ borderColor: "rgba(227,140,152,0.34)", color: "var(--red)" }}
+                          onClick={() => focusPatternInStudio(p.tag_bit)}
+                          title={`${p.label}: ${p.accuracy.toFixed(1)}% acc, −${p.acc_loss_pts.toFixed(1)} pp impact — inspect in Replay Studio`}
+                        >
+                          {p.label} <span className="mono">{p.accuracy.toFixed(0)}%</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {a.accuracy_breakdown.strongest_patterns.length > 0 && (
+                    <div className="row wrap" style={{ gap: 6 }}>
+                      <span className="faint xs" style={{ minWidth: 58 }}>Strongest</span>
+                      {a.accuracy_breakdown.strongest_patterns.map((p) => (
+                        <button
+                          key={p.key}
+                          type="button"
+                          className="chip"
+                          style={{ borderColor: "rgba(143,195,177,0.32)", color: "var(--green)" }}
+                          onClick={() => focusPatternInStudio(p.tag_bit)}
+                          title={`${p.label}: ${p.accuracy.toFixed(1)}% acc — inspect in Replay Studio`}
+                        >
+                          {p.label} <span className="mono">{p.accuracy.toFixed(0)}%</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </section>
+
+          {/* Compact Synchronised Replay Overview Strip */}
+          <div style={{ marginTop: 16 }}>
+            <CompactReplayStrip
+              events={ev}
+              rate={rate}
+              playheadMs={playheadMs}
+              selection={selection}
+              onPlayheadChange={setPlayheadMs}
+              onOpenStudio={() => nav.setSessionTab("replay")}
+              onPractiseSection={
+                !isOsu(play.game) && play.chart_id && (selection || hardestSection)
+                  ? () => {
+                      const s = selection ?? {
+                        startMs: Math.max(0, hardestSection!.start_ms - 3000),
+                        endMs: hardestSection!.end_ms + 5000,
+                      };
+                      void clipSection(s.startMs, s.endMs, `Section ${fmtTime(s.startMs, rate)}`);
+                    }
+                  : undefined
+              }
+              clipping={clipping}
+            />
+          </div>
+
+          {/* LEVEL 3 (INVESTIGATE): Expandable deeper diagnostics on demand */}
+          {d.prediction_comparison && (() => {
+            const cmp = d.prediction_comparison!;
+            const rep = cmp.report;
+            return (
+              <DisclosureLayer
+                title="Investigate · Prediction vs reality"
+                meta={`${rep.source === "prospective" ? "Pre-play forecast" : "Out-of-sample"} · ${cmp.prediction.zone.replace("_", " ")}`}
+              >
+                <div className="band">
+                  <p className="muted small" style={{ margin: "0 0 10px", lineHeight: 1.5 }}>{rep.headline}</p>
+                  <div className="pred-compare-grid">
+                    {rep.metrics.map((m) => (
+                      <div key={m.key} className={`pred-metric-tile ${m.tone}`}>
+                        <div className="pm-label">{m.label}</div>
+                        <div className="pm-actual mono">{m.actual_text}</div>
+                        <div className="pm-pred mono">Pred {m.predicted_text} · {m.delta_text}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="pred-learned">
+                    <strong>What RhythmSync learned:</strong> {rep.what_system_learned}
+                  </div>
+                  {(rep.hypotheses.length > 0 || rep.section_comparisons.length > 0) && (
+                    <details style={{ marginTop: 10 }}>
+                      <summary className="small muted" style={{ cursor: "pointer" }}>
+                        Discrepancy hypotheses &amp; section-by-section comparison
+                        {rep.section_correlation != null && ` (section match r = ${rep.section_correlation.toFixed(2)})`}
+                      </summary>
+                      <div className="stack" style={{ gap: 10, marginTop: 10 }}>
+                        {rep.hypotheses.length > 0 && (
+                          <ul style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 6 }}>
+                            {rep.hypotheses.map((h) => (
+                              <li key={h.key} className="small" style={{ lineHeight: 1.45 }}>
+                                <strong>{h.title}</strong> <KindTag k={h.evidence_level} /> — <span className="muted">{h.detail}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {rep.section_comparisons.length > 0 && (
+                          <table className="table">
+                            <thead>
+                              <tr>
+                                <th>Section</th><th className="r">NPS</th><th className="r">Pred acc</th><th className="r">Actual acc</th>
+                                <th className="r">Pred MAD</th><th className="r">Actual MAD</th><th className="r">Misses (pred / act)</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {rep.section_comparisons.map((sc) => (
+                                <tr key={sc.start_ms}>
+                                  <td className="mono">{fmtTime(sc.start_ms, rate)}–{fmtTime(sc.end_ms, rate)}</td>
+                                  <td className="r mono">{sc.nps.toFixed(1)}</td>
+                                  <td className="r mono faint">{sc.predicted_raw_acc.toFixed(1)}%</td>
+                                  <td className="r mono">{sc.actual_raw_acc.toFixed(1)}%</td>
+                                  <td className="r mono faint">{sc.predicted_mad_ms.toFixed(0)} ms</td>
+                                  <td className="r mono">{Number.isFinite(sc.actual_mad_ms) ? `${sc.actual_mad_ms.toFixed(0)} ms` : "—"}</td>
+                                  <td className="r mono">{sc.predicted_misses.toFixed(1)} / {sc.actual_misses}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              </DisclosureLayer>
+            );
+          })()}
+
+          <DisclosureLayer
+            title="Investigate · Chart fingerprint & timing metrics"
+            meta={a.head_median_ci ? fmtCi(a.head_median_ci) : `${plainMetrics.length} indicators`}
+          >
+            <div className="editorial-explore-grid" style={{ marginTop: 0 }}>
+              <div className="band">
+                {a.map_dna ? (
+                  <ChartFingerprint
+                    dna={a.map_dna}
+                    patternRules={d.pattern_rules}
+                    activeTagBit={filter.tagBit}
+                    keyCount={keyCount}
+                    bpm={chart?.dominant_bpm ?? null}
+                    onSelectPattern={(bit) => focusPatternInStudio(bit)}
+                  />
+                ) : (
+                  <div className="muted small">Chart pattern fingerprint unavailable for this play.</div>
+                )}
+              </div>
+              <div className="band">
+                <div className="section-head">
+                  <h3>Supporting indicators</h3>
+                  <span className="grow" />
+                  <button type="button" className="btn ghost small" onClick={() => nav.setSessionTab("technical")}>
+                    Full technical inspector <IArrow />
+                  </button>
+                </div>
+                <div className="kv-list">
+                  {plainMetrics.map((m) => (
+                    <div key={m.key} className="kv-row" title={m.technicalTooltip}>
+                      <div>
+                        <span className="kv-label">{m.label}</span>
+                        <span className="kv-sub">{m.plainStatus}</span>
+                      </div>
+                      <span
+                        className="kv-val"
+                        style={{
+                          color:
+                            m.tone === "warn" ? "var(--pink)" :
+                            m.tone === "good" ? "var(--green)" :
+                            m.tone === "accent" ? "var(--violet)" : "var(--text)",
+                        }}
+                      >
+                        {m.value}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </DisclosureLayer>
         </div>
       ) : tab === "hands" ? (
         /* ================================================================
-           VIEW 2: HAND BREAKDOWN (Left vs Right Head-to-Head + Per-Finger)
+           VIEW 2: HAND BREAKDOWN — Symmetrical Comparison + Dominant Visual
            ================================================================ */
         !handComparison ? (
           <div className="band">
@@ -737,9 +773,9 @@ function SessionView({
           </div>
         ) : (
           <div className="stack" style={{ gap: 18 }}>
-            {/* Head-to-Head Verdict Banner */}
-            <section className="band" aria-label="Left vs right hand verdict">
-              <div className="row wrap" style={{ alignItems: "flex-start", gap: 14, marginBottom: 14 }}>
+            {/* Head-to-Head Verdict + Symmetrical Balance Visual */}
+            <section className="hands-symmetry-visual" aria-label="Symmetrical left vs right hand comparison">
+              <div className="row wrap" style={{ alignItems: "flex-start", gap: 14, marginBottom: 16 }}>
                 <div style={{ flex: 1, minWidth: 240 }}>
                   <div className="meta-line" style={{ marginBottom: 4 }}>
                     <span className="eyebrow">Left vs right hand</span>
@@ -752,77 +788,104 @@ function SessionView({
                           : "Single-play gap"}
                     </span>
                   </div>
-                  <h2 style={{ margin: "4px 0 6px", fontSize: 22, fontWeight: 600 }}>{handComparison.headline}</h2>
+                  <h2 style={{ margin: "4px 0 6px", fontSize: 22, fontWeight: 580, letterSpacing: "-0.02em" }}>{handComparison.headline}</h2>
                   <p className="muted small" style={{ margin: 0, lineHeight: 1.5 }}>{handComparison.summary}</p>
                 </div>
-                <button type="button" className="btn ghost small" onClick={() => nav.go("training", undefined, "experiments")}>
+                <button type="button" className="btn ghost small" onClick={() => nav.go("research", undefined, "experiments")}>
                   Mirror experiments <IArrow />
                 </button>
               </div>
 
-              <TelemetryStrip
-                compact
-                items={[
-                  {
-                    label: "Spread gap (L vs R)",
-                    value:
-                      handComparison.spreadDiffMs != null
-                        ? `${Math.abs(handComparison.spreadDiffMs).toFixed(1)} ms`
-                        : "—",
-                    tone:
-                      handComparison.spreadDiffMs != null && Math.abs(handComparison.spreadDiffMs) >= 2.5
-                        ? "accent"
-                        : "default",
-                    sub:
-                      handComparison.spreadDiffMs == null
-                        ? "Not enough hits"
-                        : Math.abs(handComparison.spreadDiffMs) < 0.5
-                          ? "Identical consistency"
-                          : handComparison.spreadDiffMs < 0
-                            ? "Left hand tighter"
-                            : "Right hand tighter",
-                  },
-                  {
-                    label: "Accuracy gap (L vs R)",
-                    value:
-                      handComparison.accDiffPp != null
-                        ? `${handComparison.accDiffPp >= 0 ? "+" : "−"}${Math.abs(handComparison.accDiffPp).toFixed(2)} pp`
-                        : "—",
-                    sub:
-                      handComparison.accDiffPp == null
-                        ? "—"
-                        : Math.abs(handComparison.accDiffPp) < 0.3
-                          ? "Virtually tied"
-                          : handComparison.accDiffPp > 0
-                            ? "Left hand higher"
-                            : "Right hand higher",
-                  },
-                  {
-                    label: "Timing offset diff",
-                    value:
-                      handComparison.biasDiffMs != null
-                        ? `${handComparison.biasDiffMs >= 0 ? "+" : "−"}${Math.abs(handComparison.biasDiffMs).toFixed(1)} ms`
-                        : "—",
-                    sub:
-                      handComparison.biasDiffMs == null
-                        ? "—"
-                        : Math.abs(handComparison.biasDiffMs) < 1.5
-                          ? "Hands aligned"
-                          : handComparison.biasDiffMs < 0
-                            ? "Left hits earlier than right"
-                            : "Right hits earlier than left",
-                  },
-                  {
-                    label: "Misses (L / R)",
-                    value: `${handComparison.left.nMiss} / ${handComparison.right.nMiss}`,
-                    tone:
-                      handComparison.left.nMiss === 0 && handComparison.right.nMiss === 0
-                        ? "good"
-                        : "default",
-                    sub: `${(handComparison.left.missRate * 100).toFixed(1)}% vs ${(handComparison.right.missRate * 100).toFixed(1)}%`,
-                  },
-                ]}
-              />
+              {/* Opposing Symmetrical Comparison Bars */}
+              {(() => {
+                const L = handComparison.left;
+                const R = handComparison.right;
+                const maxMad = Math.max(10, Number.isFinite(L.mad) ? L.mad : 0, Number.isFinite(R.mad) ? R.mad : 0);
+                const maxMissPct = Math.max(2, L.missRate * 100, R.missRate * 100);
+                const leftBetterAcc = L.accuracy > R.accuracy + 0.3;
+                const rightBetterAcc = R.accuracy > L.accuracy + 0.3;
+                const leftBetterMad = Number.isFinite(L.mad) && Number.isFinite(R.mad) && L.mad < R.mad - 0.5;
+                const rightBetterMad = Number.isFinite(L.mad) && Number.isFinite(R.mad) && R.mad < L.mad - 0.5;
+                return (
+                  <div style={{ marginBottom: 18 }}>
+                    <div className="hands-vs-row" style={{ borderTop: 0, paddingTop: 0, paddingBottom: 4 }}>
+                      <div className="hands-bar-side left faint xs" style={{ fontWeight: 600 }}>LEFT HAND</div>
+                      <div className="hands-vs-label">VS</div>
+                      <div className="hands-bar-side right faint xs" style={{ fontWeight: 600 }}>RIGHT HAND</div>
+                    </div>
+                    <div className="hands-vs-row">
+                      <div className="hands-bar-side left">
+                        <span className="mono small" style={{ color: leftBetterAcc ? "var(--green)" : "var(--text)" }}>{L.accuracy.toFixed(1)}%</span>
+                        <div className="hands-bar-track">
+                          <div className={`hands-bar-fill ${leftBetterAcc ? "win" : ""}`} style={{ width: `${Math.max(4, Math.min(100, L.accuracy))}%` }} />
+                        </div>
+                      </div>
+                      <div className="hands-vs-label">Accuracy</div>
+                      <div className="hands-bar-side right">
+                        <div className="hands-bar-track">
+                          <div className={`hands-bar-fill ${rightBetterAcc ? "win" : ""}`} style={{ width: `${Math.max(4, Math.min(100, R.accuracy))}%` }} />
+                        </div>
+                        <span className="mono small" style={{ color: rightBetterAcc ? "var(--green)" : "var(--text)" }}>{R.accuracy.toFixed(1)}%</span>
+                      </div>
+                    </div>
+                    <div className="hands-vs-row">
+                      <div className="hands-bar-side left">
+                        <span className="mono small" style={{ color: leftBetterMad ? "var(--green)" : "var(--text)" }}>
+                          {Number.isFinite(L.mad) ? `${L.mad.toFixed(1)} ms` : "—"}
+                        </span>
+                        <div className="hands-bar-track">
+                          <div className={`hands-bar-fill ${leftBetterMad ? "win" : "rose"}`} style={{ width: `${Math.max(4, Math.min(100, ((Number.isFinite(L.mad) ? L.mad : 0) / maxMad) * 100))}%` }} />
+                        </div>
+                      </div>
+                      <div className="hands-vs-label">Spread (lower better)</div>
+                      <div className="hands-bar-side right">
+                        <div className="hands-bar-track">
+                          <div className={`hands-bar-fill ${rightBetterMad ? "win" : "rose"}`} style={{ width: `${Math.max(4, Math.min(100, ((Number.isFinite(R.mad) ? R.mad : 0) / maxMad) * 100))}%` }} />
+                        </div>
+                        <span className="mono small" style={{ color: rightBetterMad ? "var(--green)" : "var(--text)" }}>
+                          {Number.isFinite(R.mad) ? `${R.mad.toFixed(1)} ms` : "—"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="hands-vs-row">
+                      <div className="hands-bar-side left">
+                        <span className="mono small">{(L.missRate * 100).toFixed(1)}% <span className="faint xs">({L.nMiss})</span></span>
+                        <div className="hands-bar-track">
+                          <div className="hands-bar-fill rose" style={{ width: `${Math.min(100, ((L.missRate * 100) / maxMissPct) * 100)}%` }} />
+                        </div>
+                      </div>
+                      <div className="hands-vs-label">Miss rate</div>
+                      <div className="hands-bar-side right">
+                        <div className="hands-bar-track">
+                          <div className="hands-bar-fill rose" style={{ width: `${Math.min(100, ((R.missRate * 100) / maxMissPct) * 100)}%` }} />
+                        </div>
+                        <span className="mono small">{(R.missRate * 100).toFixed(1)}% <span className="faint xs">({R.nMiss})</span></span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Interactive Data-Derived Per-Lane Rhythm Columns */}
+              <div style={{ paddingTop: 14, borderTop: "1px solid var(--line)" }}>
+                <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                  <span className="faint xs">Per-finger lane consistency · click any lane to filter Replay Studio</span>
+                  <span className="faint xs mono">
+                    Offset diff:{" "}
+                    {handComparison.biasDiffMs != null
+                      ? `${handComparison.biasDiffMs >= 0 ? "+" : "−"}${Math.abs(handComparison.biasDiffMs).toFixed(1)} ms`
+                      : "—"}
+                  </span>
+                </div>
+                <LaneRhythmColumns
+                  lanes={[
+                    ...handComparison.left.lanes,
+                    ...(handComparison.center ? handComparison.center.lanes : []),
+                    ...handComparison.right.lanes,
+                  ]}
+                  onSelectLane={focusLaneInStudio}
+                />
+              </div>
             </section>
 
             {/* Side-by-Side Hand Cards */}
@@ -830,11 +893,13 @@ function SessionView({
               <HandPanelCard
                 hand={handComparison.left}
                 isWinner={handComparison.betterHand === "left"}
+                game={play.game}
                 onSelectLane={focusLaneInStudio}
               />
               <HandPanelCard
                 hand={handComparison.right}
                 isWinner={handComparison.betterHand === "right"}
+                game={play.game}
                 onSelectLane={focusLaneInStudio}
               />
             </div>
@@ -843,6 +908,7 @@ function SessionView({
               <HandPanelCard
                 hand={handComparison.center}
                 isWinner={false}
+                game={play.game}
                 onSelectLane={focusLaneInStudio}
               />
             )}
@@ -928,9 +994,10 @@ function SessionView({
           events={ev}
           sections={a.sections}
           patternRules={d.pattern_rules}
+          game={play.game}
           rate={rate}
           windows={windows}
-          keyCount={chart?.key_count ?? play.key_count ?? 4}
+          keyCount={keyCount || ev.reduce((width, event) => Math.max(width, event.lane), 1)}
           laneKeys={laneKeys}
           playheadMs={playheadMs}
           onPlayheadChange={setPlayheadMs}
@@ -946,29 +1013,20 @@ function SessionView({
         />
       ) : (
         /* ================================================================
-           VIEW 3: TECHNICAL ANALYSIS (4 Focused Peer Sub-Panes)
+           VIEW 4: TECHNICAL — Expandable Evidence & Measurement Inspector
            ================================================================ */
-        <div className="stack" style={{ gap: 16 }}>
-          <div className="row wrap" style={{ justifyContent: "space-between", gap: 10 }}>
-            <div className="seg" role="tablist" aria-label="Technical analysis sections">
-              <button type="button" role="tab" aria-selected={techPane === "summary"} className={techPane === "summary" ? "on" : ""} onClick={() => setTechPane("summary")}>
-                Validation &amp; summary
-              </button>
-              <button type="button" role="tab" aria-selected={techPane === "patterns"} className={techPane === "patterns" ? "on" : ""} onClick={() => setTechPane("patterns")}>
-                Lanes &amp; patterns ({a.lanes.length + a.patterns.length})
-              </button>
-              <button type="button" role="tab" aria-selected={techPane === "sections"} className={techPane === "sections" ? "on" : ""} onClick={() => setTechPane("sections")}>
-                Sections &amp; releases
-              </button>
-              <button type="button" role="tab" aria-selected={techPane === "metadata"} className={techPane === "metadata" ? "on" : ""} onClick={() => setTechPane("metadata")}>
-                Metadata
-              </button>
-            </div>
+        <div className="stack" style={{ gap: 6 }}>
+          <div className="row wrap" style={{ justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
+            <span className="muted small">Expand any evidence layer to inspect raw estimators, per-lane tables, and replay metadata.</span>
             <span className="faint xs mono">Analysis {d.analysis_version} · {d.plays_on_chart} play(s) of this chart</span>
           </div>
 
-          {techPane === "summary" && (
-            <div className="stack" style={{ gap: 18 }}>
+          <DisclosureLayer
+            title="Validation & primary measurements"
+            meta={a.head_median_ci ? fmtCi(a.head_median_ci) : fmtMs(a.heads.median)}
+            defaultOpen
+          >
+            <div className="stack" style={{ gap: 16 }}>
               {populations && (
                 <section className="band">
                   <div className="section-head">
@@ -1055,10 +1113,13 @@ function SessionView({
                 )}
               </section>
             </div>
-          )}
+          </DisclosureLayer>
 
-          {techPane === "patterns" && (
-            <div className="stack" style={{ gap: 18 }}>
+          <DisclosureLayer
+            title="Lanes, hands & pattern breakdown"
+            meta={`${a.lanes.length} lanes · ${a.patterns.length} patterns`}
+          >
+            <div className="stack" style={{ gap: 16 }}>
               <div className="grid" style={{ gridTemplateColumns: "minmax(0, 0.85fr) minmax(0, 1.15fr)" }}>
                 <div className="band">
                   <div className="section-head">
@@ -1130,10 +1191,13 @@ function SessionView({
                 <GroupTable groups={a.density} showRule={false} compact />
               </div>
             </div>
-          )}
+          </DisclosureLayer>
 
-          {techPane === "sections" && (
-            <div className="stack" style={{ gap: 18 }}>
+          <DisclosureLayer
+            title="Sections, thirds & long-note releases"
+            meta={`${a.sections.length} sections${a.ln_count > 0 ? ` · ${a.ln_count} LNs` : ""}`}
+          >
+            <div className="stack" style={{ gap: 16 }}>
               <div className="band">
                 <div className="section-head">
                   <h3>10-second section breakdown</h3>
@@ -1267,9 +1331,12 @@ function SessionView({
                   </div>
                 )}
             </div>
-          )}
+          </DisclosureLayer>
 
-          {techPane === "metadata" && (
+          <DisclosureLayer
+            title="Session metadata, tags & device profile"
+            meta={`Play #${play.id}`}
+          >
             <div className="band">
               <div className="section-head">
                 <h3>Session metadata</h3>
@@ -1319,7 +1386,7 @@ function SessionView({
               </div>
               {chart?.path && <div className="faint xs mono" style={{ marginTop: 10 }}>{chart.path}</div>}
             </div>
-          )}
+          </DisclosureLayer>
         </div>
       )}
     </div>
@@ -1329,10 +1396,12 @@ function SessionView({
 function HandPanelCard({
   hand,
   isWinner,
+  game,
   onSelectLane,
 }: {
   hand: HandDetail;
   isWinner: boolean;
+  game?: GameId | null;
   onSelectLane: (lane: number) => void;
 }) {
   return (
@@ -1381,7 +1450,7 @@ function HandPanelCard({
 
       {hand.counts.some((c) => c > 0) && (
         <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line)" }}>
-          <JudgementBar counts={hand.counts} compact />
+          <JudgementBar counts={hand.counts} game={game} compact />
         </div>
       )}
 

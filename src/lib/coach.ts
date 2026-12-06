@@ -186,11 +186,12 @@ function madOf(values: number[]): number {
 export function buildHandComparison(
   a: SessionAnalysis,
   events: AnalysedEvent[],
-  keyCount: number,
+  keyCount: number | null | undefined,
   laneKeys: string[],
   patternRules: { bit: number; key: string; label: string; tier?: string }[],
 ): HandComparison | null {
-  const k = Math.max(2, keyCount || a.lanes.length || 4);
+  if (keyCount == null || !Number.isInteger(keyCount) || keyCount < 2) return null;
+  const k = keyCount;
   const handMap = new Map<string, GroupStats>();
   for (const h of a.hands ?? []) handMap.set(h.key, h);
 

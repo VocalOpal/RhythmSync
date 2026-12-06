@@ -32,14 +32,6 @@ impl Game {
     }
 }
 
-/// Clock domain a raw timestamp was recorded in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClockDomain {
-    /// Chart/song time in ms. Real time = song time / rate.
-    SongTime,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimingPoint {
     pub start_ms: f64,
@@ -91,19 +83,6 @@ impl Chart {
             .map(|n| n.end_ms.unwrap_or(n.start_ms))
             .max()
             .unwrap_or(0)
-    }
-
-    /// BPM in effect at `t` (song time). Falls back to the first timing point.
-    pub fn bpm_at(&self, t: f64) -> f64 {
-        let mut bpm = self.timing_points.first().map(|p| p.bpm).unwrap_or(0.0);
-        for p in &self.timing_points {
-            if p.start_ms <= t {
-                bpm = p.bpm;
-            } else {
-                break;
-            }
-        }
-        bpm
     }
 
     /// The BPM that covers the most playable time (Quaver's "common BPM" idea).

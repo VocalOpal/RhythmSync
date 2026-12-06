@@ -14,6 +14,7 @@ import { api } from "../lib/api";
 import { fmtDateTime } from "../lib/format";
 import { describeReport } from "../lib/importing";
 import { RELEASES_URL, shouldAutoCheckUpdates } from "../lib/updater";
+import { Devices } from "./Devices";
 
 const MAX_BANNER = 8 * 1024 * 1024;
 const BACKUP_PREVIEW_COUNT = 12;
@@ -118,6 +119,7 @@ export function SettingsPage() {
       <SubNav
         items={[
           { id: "general", label: "General" },
+          { id: "games", label: "Games & Devices" },
           { id: "automation", label: "Automation" },
           { id: "data", label: "Data & backups", count: backups.length || null },
           { id: "methods", label: "Privacy & methods" },
@@ -126,6 +128,8 @@ export function SettingsPage() {
         onSelect={setView}
         label="Settings sections"
       />
+
+      {view === "games" && <Devices embedded />}
 
       {view === "general" && (
         <div className="stack" style={{ gap: 18, maxWidth: 680 }}>
