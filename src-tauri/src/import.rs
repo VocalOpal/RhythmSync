@@ -46,7 +46,7 @@ pub struct ImportReport {
     pub errors: Vec<String>,
 }
 
-fn sha256(b: &[u8]) -> String {
+pub(crate) fn sha256(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -57,7 +57,7 @@ fn file_size_error(max_bytes: usize) -> io::Error {
     )
 }
 
-fn read_quaver_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_quaver_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     if len > max_bytes as u64 {
@@ -477,7 +477,7 @@ pub fn index_charts(conn: &Connection, songs: &Path) -> HashMap<String, PathBuf>
 // Storage helpers
 // ---------------------------------------------------------------------------
 
-fn store_source(store: &Store, kind: &str, original: &Path, bytes: &[u8], ext: &str) -> rusqlite::Result<(i64, bool)> {
+pub(crate) fn store_source(store: &Store, kind: &str, original: &Path, bytes: &[u8], ext: &str) -> rusqlite::Result<(i64, bool)> {
     let h = sha256(bytes);
     if let Some(id) = store.conn.query_row("SELECT id FROM source_files WHERE sha256 = ?1", [&h], |r| r.get(0)).optional()? {
         return Ok((id, false));
@@ -499,7 +499,7 @@ pub fn read_source(store: &Store, source_id: i64) -> Option<Vec<u8>> {
     read_source_result(store, source_id).ok()
 }
 
-fn read_source_result(store: &Store, source_id: i64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_source_result(store: &Store, source_id: i64) -> Result<Vec<u8>, String> {
     let (name, kind): (String, String) = store
         .conn
         .query_row(
@@ -508,16 +508,17 @@ fn read_source_result(store: &Store, source_id: i64) -> Result<Vec<u8>, String> 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| format!("stored source {source_id}: {e}"))?;
-    let max_bytes = if kind == "quaver_chart" {
-        MAX_QUA_BYTES
-    } else {
-        MAX_QR_BYTES
+    let max_bytes = match kind.as_str() {
+        "quaver_chart" => MAX_QUA_BYTES,
+        "osu_chart" => rhythm_core::osu::MAX_OSU_BYTES,
+        "osu_replay" => rhythm_core::osu::MAX_OSR_BYTES,
+        _ => MAX_QR_BYTES,
     };
     let path = store.originals().join(name);
     read_quaver_file(&path, max_bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn chart_stats(c: &Chart) -> (usize, usize, f64, f64) {
+pub(crate) fn chart_stats(c: &Chart) -> (usize, usize, f64, f64) {
     let notes: Vec<i32> = c.notes.iter().filter(|n| !n.is_mine).map(|n| n.start_ms).collect();
     let lns = c.notes.iter().filter(|n| n.is_long() && !n.is_mine).count();
     let span = (c.length_ms() - notes.first().copied().unwrap_or(0)).max(1) as f64 / 1000.0;
@@ -532,8 +533,10 @@ fn chart_stats(c: &Chart) -> (usize, usize, f64, f64) {
     (notes.len(), lns, notes.len() as f64 / span, peak as f64 / 2.0)
 }
 
+#[derive(Default)]
 pub struct ChartCache {
     pub by_hash: HashMap<String, (i64, Chart)>,
+    pub osu: HashMap<String, (i64, Chart, rhythm_core::osu::OsuBeatmapMeta)>,
 }
 
 /// Load (or import) the chart with this hash. Returns its row id and parsed chart.
@@ -618,7 +621,7 @@ pub fn derive(chart: &Chart, replay: &QuaverReplay) -> Result<Derived, String> {
     })
 }
 
-fn status_str(s: ValidationStatus) -> &'static str {
+pub(crate) fn status_str(s: ValidationStatus) -> &'static str {
     match s {
         ValidationStatus::Verified => "verified",
         ValidationStatus::Approximate => "approximate",
@@ -627,7 +630,7 @@ fn status_str(s: ValidationStatus) -> &'static str {
     }
 }
 
-fn device_at(conn: &Connection, played_at: i64) -> Option<i64> {
+pub(crate) fn device_at(conn: &Connection, played_at: i64) -> Option<i64> {
     conn.query_row(
         "SELECT id FROM device_profiles WHERE activated_at IS NOT NULL AND activated_at <= ?1 ORDER BY activated_at DESC LIMIT 1",
         [played_at],
@@ -829,7 +832,7 @@ pub fn import_chart_file(store: &Store, cache: &mut ChartCache, path: &Path, rep
 #[cfg(test)]
 pub fn recompute(store: &Store, only_missing_or_stale: bool, index: &HashMap<String, PathBuf>, quaver_dir: Option<&Path>) -> ImportReport {
     let mut report = ImportReport::default();
-    let mut cache = ChartCache { by_hash: HashMap::new() };
+    let mut cache = ChartCache::default();
     let rows: Vec<(i64, i64, String, Option<String>)> = {
         let mut st = store
             .conn
@@ -919,7 +922,7 @@ pub fn recompute_unlocked<F: Fn(usize, usize) + Send + Sync>(
     let mut report = ImportReport::default();
     let (generation, jobs) = {
         let s = writer.lock().unwrap_or_else(|p| p.into_inner());
-        let mut cache = ChartCache { by_hash: HashMap::new() };
+        let mut cache = ChartCache::default();
         let rows: Vec<(i64, i64, String, Option<String>)> = {
             let mut st = s
                 .conn
@@ -1062,7 +1065,7 @@ mod tests {
         std::fs::File::create(&replay).unwrap().set_len(32 * 1024 * 1024 + 1).unwrap();
         std::fs::File::create(&chart).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
         let store = Store::new(crate::db::open(&dir.join("rhythmsync.db")).unwrap(), dir.clone());
-        let mut cache = ChartCache { by_hash: HashMap::new() };
+        let mut cache = ChartCache::default();
         let mut report = ImportReport::default();
 
         import_replay(&store, &mut cache, &replay, &HashMap::new(), None, &mut report);
@@ -1081,7 +1084,7 @@ mod tests {
         let backups = dir.join("backups");
         std::fs::create_dir_all(&backups).unwrap();
         let store = Store::new(crate::db::open(&dir.join("rhythmsync.db")).unwrap(), dir.clone());
-        let mut cache = ChartCache { by_hash: HashMap::new() };
+        let mut cache = ChartCache::default();
         let mut initial = ImportReport::default();
         let index = HashMap::new();
         import_replay(&store, &mut cache, &fixture("pass_ln.qr"), &index, None, &mut initial);
@@ -1115,7 +1118,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("t.db");
         let store = Store::new(crate::db::open(&db_path).unwrap(), dir.clone());
-        let mut cache = ChartCache { by_hash: HashMap::new() };
+        let mut cache = ChartCache::default();
         let empty = HashMap::new();
 
         // Replay without its chart: kept, flagged chart_missing.

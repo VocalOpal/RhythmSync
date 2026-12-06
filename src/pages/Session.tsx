@@ -35,7 +35,7 @@ import {
   summarizePopulations,
   type HandDetail,
 } from "../lib/coach";
-import { fmtCi, fmtDateTime, fmtMs, fmtNum, fmtPct, fmtTime, STATUS_HELP } from "../lib/format";
+import { fmtCi, fmtDateTime, fmtMs, fmtNum, fmtPct, fmtTime, isOsu, STATUS_HELP } from "../lib/format";
 
 type TechPane = "summary" | "patterns" | "sections" | "metadata";
 
@@ -214,7 +214,13 @@ function SessionView({
   const mainFinding = useMemo(() => (a ? buildMainFinding(play, a, d.timing_baseline) : null), [play, a, d.timing_baseline]);
   const plainMetrics = useMemo(() => (a ? buildPlainMetrics(play, a, d.quaver_timing) : []), [play, a, d.quaver_timing]);
   const nextSteps = useMemo(
-    () => (a ? buildNextSteps(play, a, hardestSection, rate, d.timing_baseline) : []),
+    // Launching and drill clips go through Quaver, so osu! plays don't offer them.
+    () =>
+      a
+        ? buildNextSteps(play, a, hardestSection, rate, d.timing_baseline).filter(
+            (s) => !isOsu(play.game) || (s.action !== "launch_quaver" && s.action !== "clip_hardest"),
+          )
+        : [],
     [play, a, hardestSection, rate, d.timing_baseline],
   );
   const populations = useMemo(() => (a ? summarizePopulations(play, a) : null), [play, a]);
@@ -285,7 +291,9 @@ function SessionView({
               <IPlay /> Inspect in Replay
             </button>
           )}
-          <button type="button" className="btn small" onClick={() => void launchSong()}>Play in Quaver</button>
+          {!isOsu(play.game) && (
+            <button type="button" className="btn small" onClick={() => void launchSong()}>Play in Quaver</button>
+          )}
         </div>
       </header>
 
@@ -425,7 +433,7 @@ function SessionView({
                         {mainFinding.primaryLabel} <IArrow />
                       </button>
                     )}
-                    {mainFinding.primaryAction === "clip" && play.chart_id && hardestSection && (
+                    {mainFinding.primaryAction === "clip" && !isOsu(play.game) && play.chart_id && hardestSection && (
                       <button
                         type="button"
                         className="btn primary small"
@@ -580,7 +588,7 @@ function SessionView({
             onPlayheadChange={setPlayheadMs}
             onOpenStudio={() => nav.setSessionTab("replay")}
             onPractiseSection={
-              play.chart_id && (selection || hardestSection)
+              !isOsu(play.game) && play.chart_id && (selection || hardestSection)
                 ? () => {
                     const s = selection ?? {
                       startMs: Math.max(0, hardestSection!.start_ms - 3000),
@@ -932,7 +940,7 @@ function SessionView({
           onSelectEvent={setSelectedIdx}
           filter={filter}
           onFilterChange={setFilter}
-          onClipSection={play.chart_id ? clipSection : undefined}
+          onClipSection={play.chart_id && !isOsu(play.game) ? clipSection : undefined}
           clipping={clipping}
           hardestSection={hardestSection}
         />

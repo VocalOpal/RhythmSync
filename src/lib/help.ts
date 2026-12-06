@@ -69,7 +69,8 @@ export const PAGE_HELP: Record<Page, PageHelp> = {
     title: "Games & Devices",
     summary: "Connect your game folders and describe your setup.",
     sections: [
-      { heading: "Games", text: "Point RhythmSync at your Quaver or osu! install. New replays are imported automatically while the app is open." },
+      { heading: "Games", text: "Point RhythmSync at your Quaver or osu! install. Quaver replays import automatically while the app is open; for osu!mania, press Sync replays after playing." },
+      { heading: "Both games", text: "If you play Quaver and osu!mania, the switch in the title bar picks which game the coach, Training and offset advice look at. Games are never mixed." },
       { heading: "Profiles", text: "Optional hardware setups (keyboard, audio) you can tag plays with, to compare setups later." },
     ],
   },
@@ -91,7 +92,7 @@ export interface TourStep {
 
 export const TOUR_STEPS: TourStep[] = [
   { page: "home", title: "Welcome to RhythmSync", body: "A 30-second tour of where things are. You can reopen it any time from the ? button in the top bar." },
-  { page: "devices", title: "1. Connect your game", body: "Link your Quaver or osu! folder here. Replays import automatically after that." },
+  { page: "devices", title: "1. Connect your game", body: "Link your Quaver or osu! folder here, then sync your replays." },
   { page: "library", title: "2. Your replays", body: "Every imported play. Click one to analyse it." },
   { page: "session", view: "review", title: "3. Analysis", body: "One play in detail: the main thing that cost you accuracy and what to practise. Early/late timing on a single map is often the map's own timing, and RhythmSync tells you when that's the case." },
   { page: "training", view: "today", title: "4. Training", body: "Picks from your installed songs, starting comfortable and ramping up. Sort them by easiest, hardest or pattern." },

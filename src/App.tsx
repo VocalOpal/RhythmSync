@@ -34,7 +34,8 @@ import {
   type PageViews,
   type SessionTab,
 } from "./components/ui";
-import { api, type PlaySummary } from "./lib/api";
+import { api, type GameId, type PlaySummary } from "./lib/api";
+import { GAME_LABEL } from "./lib/format";
 import { markTourDone, TOUR_STEPS, tourDone } from "./lib/help";
 import { RELEASES_LATEST_URL, useAppUpdater } from "./lib/updater";
 import { Calibration } from "./pages/Calibration";
@@ -89,6 +90,9 @@ function TitleBar({
   onSelectSubView,
   onOpenPalette,
   onOpenHelp,
+  games,
+  activeGame,
+  onSelectGame,
 }: {
   collapsed: boolean;
   onToggleSidebar: () => void;
@@ -99,6 +103,9 @@ function TitleBar({
   onSelectSubView: (view: AnyView) => void;
   onOpenPalette: () => void;
   onOpenHelp: () => void;
+  games: GameId[];
+  activeGame: GameId | null;
+  onSelectGame: (game: GameId) => void;
 }) {
   const safeWin = () => {
     try {
@@ -161,6 +168,22 @@ function TitleBar({
             <span>{syncProgress}</span>
           </span>
         )}
+        {games.length > 1 && activeGame && (
+          <div className="seg tb-game-switch" role="group" aria-label="Game the coach looks at">
+            {games.map((g) => (
+              <button
+                key={g}
+                type="button"
+                className={g === activeGame ? "on" : ""}
+                aria-pressed={g === activeGame}
+                title={`Coach ${GAME_LABEL[g] ?? g} plays`}
+                onClick={() => onSelectGame(g)}
+              >
+                {GAME_LABEL[g] ?? g}
+              </button>
+            ))}
+          </div>
+        )}
         <button
           type="button"
           className="tb-cmd-btn"
@@ -210,6 +233,7 @@ export default function App() {
   const [tourIndex, setTourIndex] = useState<number | null>(() => (tourDone() ? null : 0));
   const [libraryState, setLibraryState] = useState<LibraryViewState>(INITIAL_LIBRARY_STATE);
   const [version, setVersion] = useState(0);
+  const [gameState, setGameState] = useState<{ games: GameId[]; active: GameId | null }>({ games: [], active: null });
   const [toastMsg, setToast] = useState<{ msg: string; kind: "ok" | "err"; ms?: number } | null>(null);
   const [toastHover, setToastHover] = useState(false);
   const [settings, setSettings] = useState<Record<string, string>>({});
@@ -432,6 +456,28 @@ export default function App() {
     setToast({ msg, kind });
   }, []);
   const bump = useCallback(() => setVersion((v) => v + 1), []);
+  useEffect(() => {
+    let live = true;
+    api
+      .appInfo()
+      .then((i) => live && setGameState({ games: i.games ?? [], active: i.active_game ?? null }))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [version]);
+  const selectGame = useCallback(
+    (g: GameId) => {
+      api
+        .setSetting("active_game", g)
+        .then(() => {
+          toast(`Coaching ${GAME_LABEL[g] ?? g} plays`);
+          bump();
+        })
+        .catch((err) => toast(String(err), "err"));
+    },
+    [bump, toast],
+  );
   const openCommandPalette = useCallback(() => setPaletteOpen(true), []);
   const updater = useAppUpdater(settings, toast);
 
@@ -648,6 +694,9 @@ export default function App() {
             onSelectSubView={(v) => setView(page, v as never)}
             onOpenPalette={() => setPaletteOpen(true)}
             onOpenHelp={() => setHelpOpen(true)}
+            games={gameState.games}
+            activeGame={gameState.active}
+            onSelectGame={selectGame}
           />
           {updater.available && !updater.dismissed && (
             <div className="update-banner" role="region" aria-label="App update available">

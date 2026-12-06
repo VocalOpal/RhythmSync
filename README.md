@@ -200,19 +200,21 @@ Yes, there is quite a lot going on underneath the UI.
 
 ## Supported games
 
-Quaver is currently the primary focus of RhythmSync, although I'd love to expand support to other rhythm games over time.
+Quaver is the primary focus of RhythmSync, and osu!mania is now supported too.
 
 | Game | Status |
 |---|---|
 | Quaver 4K | Supported |
 | Quaver 7K | Supported |
-| osu!mania | Planned |
+| osu!mania 4K / 7K (lazer and stable) | Supported |
 | osu!standard | Planned |
 | Etterna | Planned |
 | StepMania | Planned |
 | Friday Night Funkin' | Planned |
 
 Additional games will only be enabled once their replay reconstruction can be reliably validated against their own recorded results.
+
+**osu!mania notes:** replays from osu!lazer (read from its file store and `exports/`) and osu!stable (`Data/r`, `Replays`) are imported on native mania beatmaps at any key count; coaching covers 4K and 7K. Stable and lazer judgement rules are reconstructed separately (including Score V2), with Mirror, Hard Rock, Easy and rate mods. Converted osu!standard beatmaps, Random and Autoplay are rejected. osu! replays don't record your offset, so offset advice for osu! is a relative change and RhythmSync never edits osu!'s settings. If you play both games, the title-bar switch picks which one the coach looks at.
 
 ### Quaver compatibility
 

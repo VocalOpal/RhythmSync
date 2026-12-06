@@ -1660,6 +1660,9 @@ details > summary::-webkit-details-marker { display: none; }
   .arcade-body { grid-template-columns: 1fr; }
 }
 
+/* ---- Title-bar game switch ---- */
+.tb-game-switch button { padding: 3px 9px; font-size: 11.5px; }
+
 /* ---- Help & guided tour ---- */
 .tb-help-btn {
   width: 24px;

@@ -20,7 +20,14 @@ pub async fn app_info(state: State<'_, AppState>) -> R<Value> {
             .conn
             .query_row("SELECT (SELECT COUNT(*) FROM plays), (SELECT COUNT(*) FROM charts)", [], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(e)?;
+        let games: Vec<String> = {
+            let mut st = s.conn.prepare("SELECT game FROM plays GROUP BY game ORDER BY MAX(played_at) DESC").map_err(e)?;
+            let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
+            rows.flatten().collect()
+        };
         Ok(json!({
+            "games": games,
+            "active_game": active_game(&s.conn),
             "app_version": env!("CARGO_PKG_VERSION"),
             "data_dir": s.data_dir,
             "schema_version": db::schema_version(&s.conn),
@@ -96,7 +103,7 @@ pub async fn scan_quaver(app: tauri::AppHandle, state: State<'_, AppState>) -> R
                 }
             }
             let mut report = ImportReport::default();
-            let mut cache = ChartCache { by_hash: HashMap::new() };
+            let mut cache = ChartCache::default();
             let total = files.len();
             let tx = s.conn.unchecked_transaction().map_err(e)?;
             for (i, f) in files.iter().enumerate() {
@@ -143,8 +150,21 @@ pub async fn import_files(app: tauri::AppHandle, state: State<'_, AppState>, pat
             let s = wr.lock().unwrap_or_else(|p| p.into_inner());
             let dir = quaver_dir(&s);
             let mut report = ImportReport::default();
-            let mut cache = ChartCache { by_hash: HashMap::new() };
-            let (charts, replays): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().map(PathBuf::from).partition(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("qua")));
+            let mut cache = ChartCache::default();
+            let has_ext = |p: &PathBuf, x: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(x));
+            let all: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let osu_maps: Vec<PathBuf> = all.iter().filter(|p| has_ext(p, "osu")).cloned().collect();
+            let osu_replays: Vec<PathBuf> = all.iter().filter(|p| has_ext(p, "osr")).cloned().collect();
+            if !osu_maps.is_empty() || !osu_replays.is_empty() {
+                let dirs = crate::osu_import::osu_dirs(&s.conn);
+                let tx = s.conn.unchecked_transaction().map_err(e)?;
+                crate::osu_import::import_files(&s, &osu_maps, &osu_replays, &dirs, &mut report);
+                tx.commit().map_err(e)?;
+                let retry = crate::osu_import::recompute(&s, true, &crate::osu_import::index_beatmaps(&s.conn, &dirs));
+                report.errors.extend(retry.errors);
+            }
+            let (charts, replays): (Vec<PathBuf>, Vec<PathBuf>) =
+                all.into_iter().filter(|p| !has_ext(p, "osu") && !has_ext(p, "osr")).partition(|p| has_ext(p, "qua"));
             let tx = s.conn.unchecked_transaction().map_err(e)?;
             for c in &charts {
                 import::import_chart_file(&s, &mut cache, c, &mut report);
@@ -158,7 +178,7 @@ pub async fn import_files(app: tauri::AppHandle, state: State<'_, AppState>, pat
             }
             tx.commit().map_err(e)?;
             for r in replays.iter().filter(|p| !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("qr"))) {
-                report.errors.push(format!("{}: unsupported file type (Quaver .qr and .qua are supported so far)", r.display()));
+                report.errors.push(format!("{}: unsupported file type (Quaver .qr/.qua and osu! .osr/.osu are supported)", r.display()));
             }
             (dir, index, report)
         };
@@ -197,16 +217,69 @@ pub async fn recompute_all(app: tauri::AppHandle, state: State<'_, AppState>) ->
             import::backfill_quaver_metadata(&s, dir.as_deref());
             (dir, index)
         };
-        let rep = import::recompute_unlocked(&wr, false, &index, dir.as_deref(), |done, total| {
+        let mut rep = import::recompute_unlocked(&wr, false, &index, dir.as_deref(), |done, total| {
             let _ = app.emit("import-progress", json!({"stage": "recomputing", "done": done, "total": total}));
         });
         {
             let s = wr.lock().unwrap_or_else(|p| p.into_inner());
+            let dirs = crate::osu_import::osu_dirs(&s.conn);
+            let osu = crate::osu_import::recompute(&s, false, &crate::osu_import::index_beatmaps(&s.conn, &dirs));
+            rep.scanned += osu.scanned;
+            rep.imported += osu.imported;
+            rep.errors.extend(osu.errors);
             allow_backgrounds(&app, &s);
             coach::resolve_live_predictions(&s.conn);
         }
         let _ = app.emit("import-progress", json!({"stage": "done"}));
         Ok(rep)
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+pub async fn osu_info(state: State<'_, AppState>) -> R<Value> {
+    let rd = state.reader.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = rd.lock().unwrap_or_else(|p| p.into_inner());
+        let dirs = crate::osu_import::osu_dirs(&s.conn);
+        let plays: i64 = s.conn.query_row("SELECT COUNT(*) FROM plays WHERE game='osu_mania'", [], |r| r.get(0)).map_err(e)?;
+        Ok(json!({ "lazer_dir": dirs.lazer, "stable_dir": dirs.stable, "play_count": plays }))
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+pub async fn set_osu_dir(state: State<'_, AppState>, path: String) -> R<String> {
+    check_len("path", &path, 1024)?;
+    let wr = state.writer.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let kind = crate::osu_import::classify_dir(Path::new(&path))
+            .ok_or("That folder doesn't look like osu!. Pick the osu!lazer data folder (with files/ and client.realm) or the osu!stable folder (with Songs/ and osu!.exe).")?;
+        let s = wr.lock().unwrap_or_else(|p| p.into_inner());
+        db::set_setting(&s.conn, if kind == "lazer" { "osu_lazer_dir" } else { "osu_stable_dir" }, &path).map_err(e)?;
+        Ok(kind.to_string())
+    })
+    .await
+    .map_err(e)?
+}
+
+#[tauri::command]
+pub async fn scan_osu(app: tauri::AppHandle, state: State<'_, AppState>) -> R<ImportReport> {
+    let wr = state.writer.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let s = wr.lock().unwrap_or_else(|p| p.into_inner());
+        let dirs = crate::osu_import::osu_dirs(&s.conn);
+        if !dirs.any() {
+            return Err("osu! not found. Choose your osu!lazer or osu!stable folder in Games & devices.".into());
+        }
+        let _ = app.emit("import-progress", json!({"stage": "scanning osu!"}));
+        let report = crate::osu_import::sync(&s, &dirs);
+        allow_backgrounds(&app, &s);
+        coach::resolve_live_predictions(&s.conn);
+        let _ = app.emit("import-progress", json!({"stage": "done"}));
+        Ok(report)
     })
     .await
     .map_err(e)?
@@ -248,17 +321,19 @@ pub struct PlaySummary {
     pub scroll_speed: Option<i64>,
     pub frame_quant_ms: Option<f64>,
     pub fps_limit: Option<i64>,
+    pub game: String,
 }
 
 const PLAY_SELECT: &str = "SELECT p.id, p.played_at, p.status, p.status_detail, p.rate, p.mod_names, p.tags, p.chart_id,
     COALESCE(c.title, ''), COALESCE(c.artist, ''), COALESCE(c.difficulty_name, ''), COALESCE(c.creator, ''), c.key_count, c.avg_nps, c.game_difficulty,
-    p.recorded_json, d.head_mad, d.head_median, COALESCE(d.ended_early, 0), p.device_profile_id, dp.name, p.game_offset_ms, p.game_offset_source, c.background_path, p.scroll_speed, p.frame_quant_ms, p.fps_limit
+    p.recorded_json, d.head_mad, d.head_median, COALESCE(d.ended_early, 0), p.device_profile_id, dp.name, p.game_offset_ms, p.game_offset_source, c.background_path, p.scroll_speed, p.frame_quant_ms, p.fps_limit, p.game
     FROM plays p LEFT JOIN charts c ON c.id = p.chart_id LEFT JOIN play_derived d ON d.play_id = p.id LEFT JOIN device_profiles dp ON dp.id = p.device_profile_id";
 
 fn row_to_summary(r: &rusqlite::Row) -> rusqlite::Result<PlaySummary> {
     let rec: Value = serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or(Value::Null);
     let acc = rec["accuracy"].as_f64().unwrap_or(0.0);
     let ended: bool = r.get::<_, i64>(18)? != 0;
+    let game: String = r.get(27)?;
     let mut title: String = r.get(8)?;
     if title.is_empty() {
         title = "Unknown chart".into();
@@ -280,7 +355,7 @@ fn row_to_summary(r: &rusqlite::Row) -> rusqlite::Result<PlaySummary> {
         avg_nps: r.get(13)?,
         game_difficulty: r.get(14)?,
         accuracy: acc,
-        grade: grade(acc, ended).into(),
+        grade: if game == crate::osu_import::GAME { osu_grade(acc, ended) } else { grade(acc, ended) }.into(),
         counts: rec["counts"].as_array().map(|a| a.iter().map(|v| v.as_i64().unwrap_or(0)).collect()).unwrap_or_default(),
         max_combo: rec["max_combo"].as_i64().unwrap_or(0),
         spread: r.get(16)?,
@@ -294,6 +369,7 @@ fn row_to_summary(r: &rusqlite::Row) -> rusqlite::Result<PlaySummary> {
         scroll_speed: r.get(24)?,
         frame_quant_ms: r.get(25)?,
         fps_limit: r.get(26)?,
+        game,
     })
 }
 

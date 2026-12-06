@@ -135,7 +135,7 @@ Every analytical claim across Rust core, Tauri, and React follows four canonical
 
 ## 7. Multi-Game Extension Boundaries (Future Readiness)
 
-`Game` currently enumerates `Quaver`, `OsuMania`, `OsuStandard`, and `Fnf`, with **only Quaver implemented**. Before implementing osu!mania, Etterna, or StepMania:
+`Game` enumerates `Quaver`, `OsuMania`, `OsuStandard`, and `Fnf`. **Quaver and osu!mania are implemented.** The osu!mania adapter lives in `crates/core/src/osu/` (`.osr` + `.osu` parsing, stable/lazer judgement rules) and `src-tauri/src/osu_import.rs` (folder discovery, lazer file-store sniffing, catalogue). Coaching queries filter on the active game (`active_game_sql!` in `commands/mod.rs`) so games never mix. osu! plays have no recorded offset, so offset advice treats the current osu! offset as 0 and reports a relative change. Before adding further games:
 
 1. **Composite chart identity**: Carry `(game, chart_hash)` through `chart_catalog`, `chart_preferences`, `plan_predictions`, and exercise clip links (today only `charts` has `UNIQUE(game, hash)`).
 2. **Adapter-owned game semantics**: Keep frame decoding, native clock conversion, judgement tiers/weights, release/mine rules, mod bitmasks, and offset sign conventions inside each game adapter (`crates/core/src/<game>/`). Expose canonical real-ms `hit_error_ms`, event roles, and validation provenance to core analytics.

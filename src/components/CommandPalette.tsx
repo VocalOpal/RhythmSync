@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type PlaySummary } from "../lib/api";
 import { fmtDate } from "../lib/format";
-import { describeReport, pickAndImport } from "../lib/importing";
+import { describeReport, pickAndImport, syncAllGames } from "../lib/importing";
 import {
   DEFAULT_VIEW,
   Grade,
@@ -87,11 +87,11 @@ export function CommandPalette({
       {
         id: "act:sync",
         group: "Actions",
-        title: "Sync Quaver replays",
-        subtitle: "Scan Quaver folder and import new replays",
-        searchText: "sync quaver replays scan import refresh",
+        title: "Sync replays",
+        subtitle: "Scan Quaver and osu! folders and import new replays",
+        searchText: "sync quaver osu mania replays scan import refresh",
         run: () => {
-          api.scanQuaver()
+          syncAllGames()
             .then((r) => {
               nav.toast(describeReport(r));
               nav.bump();
@@ -103,8 +103,8 @@ export function CommandPalette({
         id: "act:import",
         group: "Actions",
         title: "Import replay or chart files…",
-        subtitle: "Pick local .qr or .qua files",
-        searchText: "import file qr qua browse",
+        subtitle: "Pick local .qr/.qua or .osr/.osu files",
+        searchText: "import file qr qua osr osu browse",
         run: () => {
           pickAndImport()
             .then((r) => {

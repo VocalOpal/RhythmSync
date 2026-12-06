@@ -2,6 +2,7 @@ mod catalog;
 mod commands;
 mod db;
 mod import;
+mod osu_import;
 mod practice;
 mod quaver_playlists;
 mod system;
@@ -34,6 +35,9 @@ pub fn run() {
             inspect_system,
             set_quaver_dir,
             scan_quaver,
+            osu_info,
+            set_osu_dir,
+            scan_osu,
             poll_quaver_changes,
             import_files,
             recompute_all,

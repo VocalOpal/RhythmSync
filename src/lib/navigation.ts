@@ -5,7 +5,7 @@ export type SessionTab = "review" | "hands" | "replay" | "technical";
 export type TrainingView = "today" | "playlists" | "drills" | "experiments" | "guides";
 export type ProgressView = "trends" | "sitting" | "charts" | "skills" | "validation";
 export type CalibrationView = "offset" | "taps" | "loopback" | "history";
-export type DevicesView = "quaver" | "system" | "profiles";
+export type DevicesView = "quaver" | "osu" | "system" | "profiles";
 export type SettingsView = "general" | "automation" | "data" | "methods";
 
 export interface PageViews {
@@ -81,6 +81,7 @@ export const PAGE_SUBVIEWS: { [K in Page]: SubViewDef<PageViews[K]>[] } = {
   ],
   devices: [
     { id: "quaver", label: "Quaver", description: "Quaver folder, replay sync, FPS settings, and drill clips" },
+    { id: "osu", label: "osu!mania", description: "osu!lazer / osu!stable folders and replay sync" },
     { id: "system", label: "System checks", description: "Local Windows audio, display, input, and power audit" },
     { id: "profiles", label: "Profiles", description: "Hardware setups tagged on plays and calibration runs" },
   ],

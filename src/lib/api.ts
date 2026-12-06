@@ -20,6 +20,14 @@ export interface PlaySummary {
   spread: number | null; bias: number | null; ended_early: boolean; device_profile_id: number | null; device_name: string | null;
   game_offset_ms: number | null; game_offset_source: string | null; background_path: string | null;
   scroll_speed?: number | null; frame_quant_ms?: number | null; fps_limit?: number | null;
+  /** "quaver" or "osu_mania". */
+  game?: GameId;
+}
+
+export type GameId = "quaver" | "osu_mania";
+
+export interface OsuInfo {
+  lazer_dir: string | null; stable_dir: string | null; play_count: number;
 }
 
 export interface AnalysedEvent {
@@ -317,6 +325,10 @@ export interface AppInfo {
   quaver_smooth_audio_timing?: boolean | null; quaver_device_buffer_ms?: number | null; quaver_volume_effect?: number | null;
   player_name: string | null; display_name: string | null;
   play_count: number; chart_count: number;
+  /** Games with imported plays, most recently played first. */
+  games?: GameId[];
+  /** The game the coach, training and offset pages look at. */
+  active_game?: GameId;
 }
 
 export interface PracticePackResult {
@@ -404,6 +416,8 @@ export interface OffsetProfile {
 
 export interface OffsetRecommendationResponse {
   recommendation: OffsetRecommendation;
+  /** Game the recommendation is for; osu! advice is relative because replays don't record the offset. */
+  game?: GameId;
   other_offset_plays: number;
   excluded_unknown_offset: number;
   offset_response: { from_offset: number; to_offset: number; expected_shift_ms: number; observed_shift_ms: number; follows: boolean; hits_from: number; hits_to: number } | null;
@@ -1131,6 +1145,9 @@ export const api = {
   inspectSystem: () => invoke<SystemSnapshot>("inspect_system"),
   setQuaverDir: (path: string) => invoke<void>("set_quaver_dir", { path }),
   scanQuaver: () => invoke<ImportReport>("scan_quaver"),
+  osuInfo: () => invoke<OsuInfo>("osu_info"),
+  setOsuDir: (path: string) => invoke<"lazer" | "stable">("set_osu_dir", { path }),
+  scanOsu: () => invoke<ImportReport>("scan_osu"),
   pollQuaverChanges: () => invoke<PollQuaverResult>("poll_quaver_changes"),
   importFiles: (paths: string[]) => invoke<ImportReport>("import_files", { paths }),
   recomputeAll: () => invoke<ImportReport>("recompute_all"),

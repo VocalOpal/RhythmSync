@@ -322,23 +322,28 @@ pub async fn offset_recommendation(state: State<'_, AppState>) -> R<Value> {
     let rd = state.reader.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = quaver_dir(&s);
+        let game = active_game(&s.conn);
+        let is_osu = game == "osu_mania";
+        // osu! offsets are not recorded in replays, so osu! advice is relative to "whatever you use now" (0).
+        let dir = if is_osu { None } else { quaver_dir(&s) };
         let qcfg = dir.as_deref().and_then(crate::system::read_quaver_config);
-        let current = qcfg.as_ref().and_then(|c| c.global_audio_offset);
+        let current = if is_osu { Some(0) } else { qcfg.as_ref().and_then(|c| c.global_audio_offset) };
         let current_visual = qcfg.as_ref().and_then(|c| c.visual_offset);
         let current_scroll_4k = qcfg.as_ref().and_then(|c| c.scroll_speed_4k);
         let mut st = s
             .conn
             .prepare(
-                "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.game_offset_ms, p.game_offset_source,
+                concat!("SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']',
+                        CASE WHEN p.game = 'osu_mania' THEN COALESCE(p.game_offset_ms, 0) ELSE p.game_offset_ms END, p.game_offset_source,
                         COALESCE(p.chart_local_offset_ms, c.local_offset_ms, 0),
                         COALESCE(p.chart_online_offset_ms, c.online_offset_ms, 0),
                         p.rate, p.scroll_speed, d.head_median, d.head_mad,
                         json_extract(p.recorded_json, '$.accuracy'), p.played_at,
                         COALESCE(p.visual_offset_ms, 0)
                  FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-                 WHERE p.status IN ('verified','approximate') AND c.is_practice = 0
-                 ORDER BY p.played_at DESC",
+                 WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND p.game = ",
+                 active_game_sql!(),
+                 " ORDER BY p.played_at DESC"),
             )
             .map_err(e)?;
         struct OffRow {
@@ -663,7 +668,7 @@ pub async fn offset_recommendation(state: State<'_, AppState>) -> R<Value> {
             "offset_response": response,
             "excluded_local_offset": excluded_local,
             "assumed_offset_plays": assumed,
-            "game": "quaver",
+            "game": game,
             "current_scroll_speed_4k": current_scroll_4k,
             "scroll_speed_profile": scroll_speed_profile,
             "scroll_confound": scroll_confound,

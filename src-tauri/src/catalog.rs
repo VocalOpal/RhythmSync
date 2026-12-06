@@ -366,7 +366,7 @@ where
         let mut st = conn
             .prepare(
                 "SELECT md5, file_mtime, profile_version, difficulties_json, map_id, mapset_id, background_path
-                 FROM chart_catalog",
+                 FROM chart_catalog WHERE game = 'quaver'",
             )
             .map_err(|e| format!("Could not read chart_catalog: {e}"))?;
         let rows = st

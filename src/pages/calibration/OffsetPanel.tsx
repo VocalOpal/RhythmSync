@@ -3,7 +3,7 @@ import { ScrollSpeedProfileChart } from "../../charts/charts";
 import { QuaverSettingPrompt, type PendingSettingConflict } from "../../components/QuaverSettingPrompt";
 import { CiTrack, ErrorNote, KindTag, Loading, SignedTimingGauge, TelemetryStrip, useLoad, useNav } from "../../components/ui";
 import { api } from "../../lib/api";
-import { fmtDateTime, fmtMs, fmtNum } from "../../lib/format";
+import { fmtDateTime, fmtMs, fmtNum, isOsu } from "../../lib/format";
 
 export function OffsetPanel() {
   const nav = useNav();
@@ -16,10 +16,12 @@ export function OffsetPanel() {
   const r = data.recommendation;
   const bands = data.scroll_speed_profile ?? [];
   const localAudit = data.local_offset_audit ?? [];
-  const qCmp = data.quaver_auto_comparison ?? null;
+  const qCmp = isOsu(data.game) ? null : data.quaver_auto_comparison ?? null;
   const prof = data.offset_profile ?? null;
   const bl = prof?.beat_lock ?? null;
   const chasing = prof?.chasing ?? null;
+  // osu! replays don't record the offset, so osu! advice is a relative change with no Apply button.
+  const osu = isOsu(data.game);
 
   const applySetting = async (setting: "GlobalAudioOffset" | "VisualOffset", val: number) => {
     setApplying(true);
@@ -54,9 +56,9 @@ export function OffsetPanel() {
         <TelemetryStrip
           items={[
             {
-              label: "Current global offset",
-              value: r.current_offset_ms != null ? `${r.current_offset_ms} ms` : "—",
-              sub: prof?.visual_offset_current_ms ? `Visual ${prof.visual_offset_current_ms} ms` : "From quaver.cfg",
+              label: osu ? "osu! offset" : "Current global offset",
+              value: osu ? "Not in replays" : r.current_offset_ms != null ? `${r.current_offset_ms} ms` : "—",
+              sub: osu ? "Advice is a change to make" : prof?.visual_offset_current_ms ? `Visual ${prof.visual_offset_current_ms} ms` : "From quaver.cfg",
             },
             {
               label: "Cross-chart timing",
@@ -127,7 +129,28 @@ export function OffsetPanel() {
           )}
 
           {/* Primary Action Hero */}
-          {lever === "visual_offset" && prof?.visual_offset_suggested_ms != null ? (
+          {osu ? (
+            <div className="offset-hero">
+              {r.recommended_change_ms != null && r.estimate ? (
+                <>
+                  <div className="faint small">Your average timing across {r.n_charts} osu!mania charts</div>
+                  <div className="offset-target">
+                    {Math.abs(r.estimate.estimate).toFixed(1)} ms {r.estimate.estimate > 0 ? "late" : "early"}
+                  </div>
+                  <div className="offset-from">
+                    Move your osu! offset by about <span className="mono" style={{ color: "var(--pink)" }}>{Math.abs(r.recommended_change_ms)} ms</span> so
+                    your average hit error moves towards 0.
+                  </div>
+                </>
+              ) : (
+                <div className="offset-target" style={{ fontSize: 30 }}>{r.estimate ? "Keep your current offset" : "Play a bit more first"}</div>
+              )}
+              <div className="faint xs" style={{ marginTop: 10 }}>
+                osu!lazer: Settings → Audio → Offset adjustment ("Calibrate using last play" does this for you). osu!stable: Options → Audio →
+                Universal offset. RhythmSync never edits osu!'s settings.
+              </div>
+            </div>
+          ) : lever === "visual_offset" && prof?.visual_offset_suggested_ms != null ? (
             <div className="offset-hero">
               <div className="faint small">Suggested <b style={{ color: "var(--text)" }}>Visual Offset</b> (keeps music in place)</div>
               <div className="offset-target">{prof.visual_offset_suggested_ms} ms</div>

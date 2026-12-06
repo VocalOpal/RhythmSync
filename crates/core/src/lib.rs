@@ -9,6 +9,7 @@ pub mod error;
 pub mod experiments;
 pub mod growth;
 pub mod model;
+pub mod osu;
 pub mod patterns;
 pub mod planner;
 pub mod profile;

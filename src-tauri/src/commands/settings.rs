@@ -4,7 +4,7 @@ use super::*;
 // Settings & backups
 // ---------------------------------------------------------------------------
 
-const SETTING_KEYS: &[&str] = &["display_name", "hero_image", "progress_dimension", "reduce_motion", "show_petals", "auto_sync_quaver", "auto_clean_clips", "auto_sync_playlists", "auto_check_updates"];
+const SETTING_KEYS: &[&str] = &["display_name", "hero_image", "progress_dimension", "reduce_motion", "show_petals", "auto_sync_quaver", "auto_clean_clips", "auto_sync_playlists", "auto_check_updates", "active_game"];
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> R<HashMap<String, String>> {
@@ -26,6 +26,9 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
     check_len(&key, &value, max)?;
     if key == "hero_image" && !value.is_empty() && !value.starts_with("data:image/") {
         return Err("Banner must be an image.".into());
+    }
+    if key == "active_game" && !value.is_empty() && !GAMES.contains(&value.as_str()) {
+        return Err("Unknown game".into());
     }
     let wr = state.writer.clone();
     tauri::async_runtime::spawn_blocking(move || {

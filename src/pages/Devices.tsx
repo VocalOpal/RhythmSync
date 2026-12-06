@@ -55,7 +55,7 @@ export function Devices() {
   const view = nav.views.devices;
   const setView = (v: DevicesView) => nav.setView("devices", v);
 
-  const { data, error } = useLoad(() => Promise.all([api.appInfo(), api.listDevices(), api.listQuaverClips()]), [nav.version]);
+  const { data, error } = useLoad(() => Promise.all([api.appInfo(), api.listDevices(), api.listQuaverClips(), api.osuInfo()]), [nav.version]);
   const sysLoad = useLoad(
     () => (view === "system" || view === "profiles" ? api.inspectSystem() : Promise.resolve(null)),
     [nav.version, view === "system" || view === "profiles"],
@@ -66,7 +66,7 @@ export function Devices() {
 
   if (error) return <div className="page-inner"><ErrorNote error={error} /></div>;
   if (!data) return <Loading />;
-  const [info, devices, clips] = data;
+  const [info, devices, clips, osu] = data;
   const sys = sysLoad.data;
   const activeId = devices.find((d) => d.activated_at != null)?.id ?? null;
 
@@ -95,6 +95,20 @@ export function Devices() {
     }
   };
 
+  const pickOsu = async () => {
+    try {
+      const dir = await open({ directory: true, title: "Select your osu!lazer data folder or osu!stable folder" });
+      if (typeof dir === "string") {
+        const kind = await api.setOsuDir(dir);
+        nav.toast(`osu!${kind} folder saved`);
+        nav.bump();
+      }
+    } catch (e) {
+      nav.toast(String(e), "err");
+    }
+  };
+  const osuFound = Boolean(osu.lazer_dir || osu.stable_dir);
+
   const fpsCapLabel =
     info.quaver_fps_limiter_type === "Unlimited" ? "Unlimited" :
     info.quaver_fps_limiter_type === "Limited" ? "Limited (240)" :
@@ -119,7 +133,7 @@ export function Devices() {
         <div className="page-header-copy">
           <h1 className="page-title">Games &amp; Devices</h1>
           <p className="page-sub">
-            Replays are copied into RhythmSync's local library. <code>quaver.cfg</code> is only edited when you explicitly click Apply (always backed up first).
+            Replays are copied into RhythmSync's local library. <code>quaver.cfg</code> is only edited when you explicitly click Apply (always backed up first). osu! files are only read.
           </p>
         </div>
         <div className="page-header-actions">
@@ -130,6 +144,18 @@ export function Devices() {
               </button>
               {info.quaver_dir && (
                 <button type="button" className="btn primary" disabled={busy} onClick={() => void act(api.scanQuaver)}>
+                  <ISync /> {busy ? "Syncing…" : "Sync replays"}
+                </button>
+              )}
+            </>
+          )}
+          {view === "osu" && (
+            <>
+              <button type="button" className="btn" disabled={busy} onClick={() => void pickOsu()}>
+                <IFolder /> Choose folder
+              </button>
+              {osuFound && (
+                <button type="button" className="btn primary" disabled={busy} onClick={() => void act(api.scanOsu)}>
                   <ISync /> {busy ? "Syncing…" : "Sync replays"}
                 </button>
               )}
@@ -158,6 +184,7 @@ export function Devices() {
       <SubNav
         items={[
           { id: "quaver", label: "Quaver", count: clips.length > 0 ? `${clips.length} clips` : null },
+          { id: "osu", label: "osu!mania", count: osu.play_count ? `${osu.play_count} plays` : null },
           { id: "system", label: "System checks", count: warnCount ? `${warnCount} warn` : null },
           { id: "profiles", label: "Profiles", count: devices.length || null },
         ]}
@@ -298,9 +325,9 @@ export function Devices() {
             <div className="section-head"><h3>Planned game adapters</h3></div>
             <div className="grid progress-summary-grid">
               <div className="band">
-                <div className="row"><strong style={{ fontSize: 14 }}>osu! (mania &amp; standard)</strong><span className="grow" /><span className="faint xs">Planned</span></div>
+                <div className="row"><strong style={{ fontSize: 14 }}>osu!standard</strong><span className="grow" /><span className="faint xs">Planned</span></div>
                 <p className="small muted" style={{ margin: "6px 0 0" }}>
-                  Will be enabled once replay reconstruction is validated against osu!'s recorded results with the same accuracy guarantees as Quaver.
+                  osu!mania is supported (see the osu!mania tab). osu!standard needs its own aim and timing analysis, so it isn't coached yet.
                 </p>
               </div>
               <div className="band">
@@ -309,6 +336,42 @@ export function Devices() {
                   FNF engines lack a shared replay format; each supported engine requires its own validated parser and judgement engine.
                 </p>
               </div>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {view === "osu" && (
+        <div className="stack" style={{ gap: 18 }}>
+          <section className="band">
+            <div className="section-head">
+              <h3>osu! installation</h3>
+              <span className="grow" />
+              <span className={`state-tag ${osuFound ? "good" : ""}`}>{osuFound ? "Connected" : "Not found"}</span>
+            </div>
+            <div className="stack" style={{ gap: 6, marginBottom: 14 }}>
+              <div className="small">
+                <span className="faint">osu!lazer: </span>
+                <span className="mono muted" style={{ wordBreak: "break-all" }}>{osu.lazer_dir ?? "not found"}</span>
+              </div>
+              <div className="small">
+                <span className="faint">osu!stable: </span>
+                <span className="mono muted" style={{ wordBreak: "break-all" }}>{osu.stable_dir ?? "not found"}</span>
+              </div>
+            </div>
+            {!osuFound && (
+              <p className="small muted" style={{ margin: "0 0 12px" }}>
+                RhythmSync looks in <code>%APPDATA%\osu</code> (lazer) and <code>%LOCALAPPDATA%\osu!</code> (stable). If you moved osu!, choose its folder.
+              </p>
+            )}
+            <div className="callout info small">
+              osu! doesn't save your offset in replays, so offset advice for osu! is a change to make (for example "move it 6 ms"), not an exact value.
+              RhythmSync never edits osu!'s settings.
+            </div>
+            <div className="faint xs" style={{ marginTop: 12 }}>
+              Supported: osu!mania replays from osu!lazer and osu!stable on native mania beatmaps, any key count (coaching for 4K and 7K),
+              Mirror, Hard Rock, Easy, Double Time, Half Time and other rate changes, Score V2 / lazer judgement rules. Not supported: converted
+              osu!standard beatmaps, Random, Autoplay. osu!lazer replays are found in its file store and exports folder; play a map, then Sync.
             </div>
           </section>
         </div>

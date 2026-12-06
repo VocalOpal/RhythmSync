@@ -17,7 +17,7 @@ import {
 } from "../components/ui";
 import { api } from "../lib/api";
 import { fmtDateTime, fmtNum } from "../lib/format";
-import { describeReport, pickAndImport } from "../lib/importing";
+import { describeReport, pickAndImport, syncAllGames } from "../lib/importing";
 
 export function Home() {
   const nav = useNav();
@@ -62,7 +62,7 @@ export function Home() {
 
   const onboardingSteps: { done: boolean; label: string; act: () => void }[] = [
     { done: Boolean(info.quaver_dir), label: "Connect Quaver folder", act: () => nav.go("devices", undefined, "quaver") },
-    { done: home.total_plays > 0, label: "Import your replays", act: () => void run(api.scanQuaver) },
+    { done: home.total_plays > 0, label: "Import your replays", act: () => void run(syncAllGames) },
     { done: !home.calibration_tasks.some((t) => t.key === "audio_tap" || t.key === "visual_tap"), label: "Run a tap calibration test", act: () => nav.go("calibration", undefined, "taps") },
     { done: home.active_exercises.length > 0 || home.validated_plays >= 5, label: "Start a focused weakness drill", act: () => nav.go("training", undefined, "drills") },
   ];
@@ -127,15 +127,15 @@ export function Home() {
             </button>
           )}
           {(!latestPlay || !info.quaver_dir) && (
-            <button type="button" className={`btn ${info.quaver_dir ? "primary" : ""}`} disabled={busy || choosingFolder} onClick={() => void run(api.scanQuaver)}>
+            <button type="button" className={`btn ${info.quaver_dir ? "primary" : ""}`} disabled={busy || choosingFolder} onClick={() => void run(syncAllGames)}>
               <ISync /> {busy ? "Syncing…" : "Sync Quaver"}
             </button>
           )}
           <OverflowMenu
             label="Actions"
             items={[
-              { id: "sync", label: "Sync Quaver replays", disabled: busy, onSelect: () => void run(api.scanQuaver) },
-              { id: "import", label: "Import .qr / .qua files…", disabled: busy, onSelect: () => void run(pickAndImport) },
+              { id: "sync", label: "Sync replays (Quaver, osu!)", disabled: busy, onSelect: () => void run(syncAllGames) },
+              { id: "import", label: "Import replay / chart files…", disabled: busy, onSelect: () => void run(pickAndImport) },
               { id: "palette", label: "Command palette", hint: "Ctrl+K", onSelect: nav.openCommandPalette },
             ]}
           />
@@ -184,7 +184,7 @@ export function Home() {
         <section className="card" style={{ marginBottom: 20 }}>
           <Empty title="No plays imported yet">
             <p className="small muted" style={{ margin: "0 0 14px" }}>
-              Connect your Quaver folder or import local .qr replays and .qua charts. Everything stays offline on this computer.
+              Connect your Quaver or osu! folder, or import local replays and charts (.qr/.qua, .osr/.osu). Everything stays offline on this computer.
             </p>
             <div className="row" style={{ justifyContent: "center", gap: 8 }}>
               <button type="button" className="btn" disabled={busy} onClick={() => void run(pickAndImport)}>
@@ -214,7 +214,7 @@ export function Home() {
           type="button"
           className="btn primary"
           disabled={busy}
-          onClick={() => (home.next.action === "scan" ? void run(api.scanQuaver) : nav.go(home.next.action as Page))}
+          onClick={() => (home.next.action === "scan" ? void run(syncAllGames) : nav.go(home.next.action as Page))}
         >
           Open <IArrow />
         </button>

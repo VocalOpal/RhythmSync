@@ -8,11 +8,13 @@ use super::*;
 pub(super) fn play_records(s: &Store) -> R<Vec<PlayRecord>> {
     let mut st = s
         .conn
-        .prepare(
+        .prepare(concat!(
             "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate, d.analysis_json
              FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-             WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 ORDER BY p.played_at",
-        )
+             WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+            active_game_sql!(),
+            " ORDER BY p.played_at"
+        ))
         .map_err(e)?;
     let rows = st
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, f64>(4)?, r.get::<_, String>(5)?)))
@@ -333,13 +335,14 @@ pub async fn get_growth(state: State<'_, AppState>, window: Option<usize>) -> R<
         let s = rd.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = s
             .conn
-            .prepare(
+            .prepare(concat!(
                 "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.recorded_json,
                         d.ended_early, d.head_mad, d.head_median, c.game_difficulty, p.rate, c.background_path,
                         p.scroll_speed, p.game_offset_ms, p.frame_quant_ms, d.analysis_json, p.fps_limit
                  FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-                 WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0",
-            )
+                 WHERE p.status IN ('verified', 'approximate') AND c.is_practice = 0 AND p.game = ",
+                active_game_sql!()
+            ))
             .map_err(e)?;
         let plays: Vec<growth::GrowthPlay> = st
             .query_map([], |r| {
@@ -532,16 +535,18 @@ struct ExercisePlay {
 
 fn load_exercise_plays(conn: &rusqlite::Connection) -> R<Vec<ExercisePlay>> {
     let mut stmt = conn
-        .prepare(
+        .prepare(concat!(
             "SELECT p.id, p.chart_id, c.title || ' [' || c.difficulty_name || ']', p.played_at, p.rate,
                     c.is_practice, p.recorded_json, d.ended_early, d.analysis_json
              FROM plays p JOIN charts c ON c.id = p.chart_id JOIN play_derived d ON d.play_id = p.id
-             WHERE p.status IN ('verified', 'approximate')
+             WHERE p.status IN ('verified', 'approximate') AND p.game = ",
+            active_game_sql!(),
+            "
                AND (c.is_practice = 0
                     OR c.id IN (SELECT practice_chart_id FROM exercises WHERE practice_chart_id IS NOT NULL)
                     OR c.hash IN (SELECT chart_hash FROM exercise_clips))
-             ORDER BY p.played_at, p.id",
-        )
+             ORDER BY p.played_at, p.id"
+        ))
         .map_err(e)?;
     let rows = stmt
         .query_map([], |r| {
@@ -934,7 +939,7 @@ pub(super) fn sync_quaver_unlocked(writer: &Arc<Mutex<Store>>, dir: &Path, app: 
             }
         }
         let mut report = ImportReport::default();
-        let mut cache = ChartCache { by_hash: HashMap::new() };
+        let mut cache = ChartCache::default();
         let tx = s.conn.unchecked_transaction().map_err(e)?;
         for f in &files {
             import::import_replay(&s, &mut cache, f, &index, Some(dir), &mut report);

@@ -97,6 +97,9 @@ export function fmtTime(songMs: number, rate = 1): string {
 export const fmtCi = (ci: { lo: number; hi: number } | null | undefined, unit = "ms") =>
   ci ? `95% CI ${ci.lo > 0 ? "+" : ""}${ci.lo.toFixed(1)} to ${ci.hi > 0 ? "+" : ""}${ci.hi.toFixed(1)} ${unit}` : "";
 
+export const GAME_LABEL: Record<string, string> = { quaver: "Quaver", osu_mania: "osu!mania" };
+export const isOsu = (game: string | null | undefined) => game === "osu_mania";
+
 export const STATUS_LABEL: Record<string, string> = {
   verified: "Verified",
   approximate: "Approximate",
@@ -111,7 +114,7 @@ export const STATUS_HELP: Record<string, string> = {
   approximate: "One or two judgements differ from Quaver's record (inputs on a window edge; replays store whole milliseconds). Still used for analysis, flagged.",
   mismatch: "Reconstruction disagrees with the game's record. Excluded from coaching.",
   unsupported: "Uses a mod RhythmSync can't reconstruct yet. Excluded from coaching.",
-  chart_missing: "The matching chart wasn't found. Import its .qua or point RhythmSync at your Quaver folder.",
+  chart_missing: "The matching chart wasn't found. Import its .qua/.osu file, or point RhythmSync at your Quaver or osu! folder.",
   error: "The file couldn't be read.",
 };
 

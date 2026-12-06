@@ -13,8 +13,8 @@ import {
   type LibraryViewState,
 } from "../components/ui";
 import { api, type PlaySummary } from "../lib/api";
-import { fmtDateTime, fmtMs, fmtNum, parseLocalDateEnd, parseLocalDateStart, STATUS_LABEL } from "../lib/format";
-import { describeReport, pickAndImport } from "../lib/importing";
+import { fmtDateTime, fmtMs, fmtNum, isOsu, parseLocalDateEnd, parseLocalDateStart, STATUS_LABEL } from "../lib/format";
+import { describeReport, pickAndImport, syncAllGames } from "../lib/importing";
 
 type SortKey = LibraryViewState["sortKey"];
 
@@ -153,7 +153,7 @@ export function Library() {
           <button type="button" className="btn" disabled={busy} onClick={() => void run(pickAndImport)}>
             <IFolder /> Import files
           </button>
-          <button type="button" className={`btn ${data[0].length === 0 ? "primary" : ""}`} disabled={busy} onClick={() => void run(api.scanQuaver)}>
+          <button type="button" className={`btn ${data[0].length === 0 ? "primary" : ""}`} disabled={busy} onClick={() => void run(syncAllGames)}>
             <ISync /> {busy ? "Syncing…" : "Sync replays"}
           </button>
         </div>
@@ -225,7 +225,7 @@ export function Library() {
 
       {data[0].length === 0 ? (
         <div className="card">
-          <Empty title="No plays imported yet">Sync your Quaver folder, or import .qr replays and their .qua charts directly.</Empty>
+          <Empty title="No plays imported yet">Sync your Quaver or osu! folder, or import .qr/.osr replays and their .qua/.osu charts directly.</Empty>
         </div>
       ) : (
         <div className="table-frame">
@@ -275,7 +275,7 @@ export function Library() {
                           {p.title}
                         </button>
                         <div className="faint xs">
-                          {p.artist} · {p.key_count ?? "?"}K {p.difficulty_name}
+                          {isOsu(p.game) ? "osu!mania · " : ""}{p.artist} · {p.key_count ?? "?"}K {p.difficulty_name}
                           {p.rate !== 1 ? ` · ${p.rate}×` : ""}
                           {p.mod_names ? ` · ${p.mod_names}` : ""}
                           {p.tags ? ` · ${p.tags}` : ""}

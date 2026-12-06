@@ -306,7 +306,7 @@ describe("UI safety copy, coaching synthesis, and SSR component smoke checks", (
     assert.equal(PAGE_SUBVIEWS.training.length, 5);
     assert.equal(PAGE_SUBVIEWS.progress.length, 5);
     assert.equal(PAGE_SUBVIEWS.calibration.length, 4);
-    assert.equal(PAGE_SUBVIEWS.devices.length, 3);
+    assert.equal(PAGE_SUBVIEWS.devices.length, 4);
     assert.equal(PAGE_SUBVIEWS.settings.length, 4);
 
     for (const [page, subs] of Object.entries(PAGE_SUBVIEWS)) {

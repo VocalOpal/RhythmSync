@@ -582,10 +582,11 @@ fn log_plan_predictions(
 
 fn available_key_counts(conn: &rusqlite::Connection) -> (Vec<u8>, u8) {
     let mut counts: HashMap<u8, i64> = HashMap::new();
-    if let Ok(mut st) = conn.prepare(
-        "SELECT c.key_count, COUNT(*) FROM plays p JOIN charts c ON c.id = p.chart_id
+    if let Ok(mut st) = conn.prepare(concat!(
+        r#"SELECT c.key_count, COUNT(*) FROM plays p JOIN charts c ON c.id = p.chart_id
          WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND c.key_count IN (4, 7)
-         GROUP BY c.key_count",
+           AND p.game = "#, active_game_sql!(), r#"
+         GROUP BY c.key_count"#),
     ) {
         if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u8, r.get::<_, i64>(1)?))) {
             for (k, n) in rows.flatten() {
@@ -593,7 +594,7 @@ fn available_key_counts(conn: &rusqlite::Connection) -> (Vec<u8>, u8) {
             }
         }
     }
-    if let Ok(mut st) = conn.prepare("SELECT DISTINCT key_count FROM chart_catalog WHERE key_count IN (4, 7)") {
+    if let Ok(mut st) = conn.prepare(concat!("SELECT DISTINCT key_count FROM chart_catalog WHERE key_count IN (4, 7) AND game = ", active_game_sql!())) {
         if let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
             for k in rows.flatten() {
                 counts.entry(k as u8).or_insert(0);
@@ -623,11 +624,12 @@ struct PlayObservations {
     distinct_players: Vec<String>,
 }
 
-fn load_play_observations(s: &Store, key_count: u8) -> R<PlayObservations> {
+/// `game: None` means the active game.
+fn load_play_observations(s: &Store, key_count: u8, game: Option<&str>) -> R<PlayObservations> {
     let mut st = s
         .conn
-        .prepare(
-            "SELECT p.id, p.chart_hash, c.title || ' [' || c.difficulty_name || ']', p.played_at,
+        .prepare(concat!(
+            r#"SELECT p.id, p.chart_hash, c.title || ' [' || c.difficulty_name || ']', p.played_at,
                     c.key_count, p.rate, p.recorded_json, d.ended_early, d.head_mad, d.head_median,
                     d.analysis_json, d.events_json, c.game_difficulty, c.path, c.source_file_id,
                     cc.profile_json, cc.difficulties_json,
@@ -639,8 +641,9 @@ fn load_play_observations(s: &Store, key_count: u8) -> R<PlayObservations> {
              WHERE p.status IN ('verified', 'approximate')
                AND c.is_practice = 0
                AND c.key_count = ?1
-             ORDER BY p.played_at ASC, p.id ASC",
-        )
+               AND p.game = COALESCE(?2, "#, active_game_sql!(), r#")
+             ORDER BY p.played_at ASC, p.id ASC"#,
+        ))
         .map_err(e)?;
 
     let mut profile_cache: HashMap<String, ChartProfile> = HashMap::new();
@@ -650,7 +653,7 @@ fn load_play_observations(s: &Store, key_count: u8) -> R<PlayObservations> {
     let mut players = std::collections::BTreeSet::new();
 
     let rows = st
-        .query_map([key_count as i64], |r| {
+        .query_map(params![key_count as i64, game], |r| {
             Ok((
                 (
                     r.get::<_, i64>(0)?,
@@ -951,7 +954,7 @@ fn load_weakness_plays(s: &Store, key_count: u8) -> Vec<PlayRecord> {
     // Filter records to matching key_count using chart metadata.
     let allowed_charts: HashSet<i64> = s
         .conn
-        .prepare("SELECT id FROM charts WHERE key_count=?1")
+        .prepare(concat!("SELECT id FROM charts WHERE key_count=?1 AND game = ", active_game_sql!()))
         .ok()
         .map(|mut st| st.query_map([key_count as i64], |r| r.get(0)).ok().map(|i| i.flatten().collect()).unwrap_or_default())
         .unwrap_or_default();
@@ -1010,13 +1013,14 @@ fn load_candidates(s: &Store, key_count: u8) -> R<Vec<CandidateSnapshot>> {
     {
         let mut st = s
             .conn
-            .prepare(
-                "SELECT LOWER(p.chart_hash), p.chart_id, p.played_at, p.rate, p.recorded_json, d.ended_early, d.analysis_json
+            .prepare(concat!(
+                r#"SELECT LOWER(p.chart_hash), p.chart_id, p.played_at, p.rate, p.recorded_json, d.ended_early, d.analysis_json
                  FROM plays p
                  JOIN charts c ON c.id = p.chart_id
                  JOIN play_derived d ON d.play_id = p.id
-                 WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND c.key_count = ?1",
-            )
+                 WHERE p.status IN ('verified','approximate') AND c.is_practice = 0 AND c.key_count = ?1
+                   AND p.game = "#, active_game_sql!(),
+            ))
             .map_err(e)?;
         let rows = st
             .query_map([key_count as i64], |r| {
@@ -1097,10 +1101,10 @@ fn load_candidates(s: &Store, key_count: u8) -> R<Vec<CandidateSnapshot>> {
     let mut st = s
         .conn
         .prepare(
-            "SELECT md5, map_id, mapset_id, title, artist, difficulty_name, creator,
+            concat!(r#"SELECT md5, map_id, mapset_id, title, artist, difficulty_name, creator,
                     background_path, difficulties_json, profile_json
              FROM chart_catalog
-             WHERE key_count = ?1",
+             WHERE key_count = ?1 AND game = "#, active_game_sql!()),
         )
         .map_err(e)?;
     let rows = st
@@ -1236,7 +1240,7 @@ fn load_coach_snapshot(s: &Store, req: &TrainingCoachRequest) -> R<CoachSnapshot
     Ok(CoachSnapshot {
         key_count,
         available_key_counts,
-        observations: load_play_observations(s, key_count)?,
+        observations: load_play_observations(s, key_count, None)?,
         raw_candidates: load_candidates(s, key_count)?,
         weakness_plays: load_weakness_plays(s, key_count),
         managed_playlists: load_managed_playlists(&s.conn),
@@ -1367,18 +1371,19 @@ pub(super) struct PlayComparisonSnapshot {
 }
 
 pub(super) fn load_play_comparison_snapshot(s: &Store, play_id: i64) -> Option<PlayComparisonSnapshot> {
-    let key_count: u8 = s
+    let (key_count, game): (i64, String) = s
         .conn
         .query_row(
-            "SELECT c.key_count FROM plays p JOIN charts c ON c.id = p.chart_id
+            "SELECT c.key_count, p.game FROM plays p JOIN charts c ON c.id = p.chart_id
              WHERE p.id = ?1 AND p.status IN ('verified','approximate') AND c.is_practice = 0",
             [play_id],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()
-        .filter(|&k| k == 4 || k == 7)? as u8;
+        .filter(|&(k, _)| k == 4 || k == 7)?;
+    let key_count = key_count as u8;
 
-    let PlayObservations { obs, .. } = load_play_observations(s, key_count).ok()?;
+    let PlayObservations { obs, .. } = load_play_observations(s, key_count, Some(&game)).ok()?;
     let target_idx = obs.iter().position(|o| o.play_id == play_id)?;
 
     // Check if an immutable prospective prediction was recorded BEFORE this play.
@@ -1484,7 +1489,7 @@ pub async fn predict_chart_preview(
             .map_err(|_| "Chart not found in catalog.".to_string())?;
         let profile: ChartProfile = serde_json::from_str(&prof_json).map_err(e)?;
         let diffs = catalog::parse_difficulties_json(&diffs_json);
-        let PlayObservations { obs, .. } = load_play_observations(&s, key_count as u8)?;
+        let PlayObservations { obs, .. } = load_play_observations(&s, key_count as u8, None)?;
         drop(s);
         let model = skill_model::build_skill_model(&obs, key_count as u8, None, now_ms());
         let gd = catalog::difficulty_at_rate(&diffs, rate)

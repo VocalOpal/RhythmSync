@@ -161,35 +161,8 @@ pub fn parse_replay(bytes: &[u8]) -> Result<QuaverReplay> {
     let pause_count = r.i32()?;
     let randomize_seed = if ver.is_some() { r.i32()? } else { -1 };
 
-    let mut compressed = &bytes[r.p..];
-    // Cap LZMA output to 64 MiB to protect against corrupt headers or decompression bombs.
-    struct BoundedVec {
-        buf: Vec<u8>,
-        limit: usize,
-    }
-    impl std::io::Write for BoundedVec {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            if self.buf.len().saturating_add(data.len()) > self.limit {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "decompressed replay frame stream exceeds 64 MiB limit",
-                ));
-            }
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut out = BoundedVec { buf: Vec::new(), limit: MAX_DECOMPRESSED_BYTES };
-    let options = lzma_rs::decompress::Options {
-        memlimit: Some(MAX_LZMA_DICTIONARY_BYTES),
-        ..Default::default()
-    };
-    lzma_rs::lzma_decompress_with_options(&mut compressed, &mut out, &options)
-        .map_err(|e| Error::Format(format!("LZMA frame stream: {e}")))?;
-    let text = String::from_utf8_lossy(&out.buf);
+    let decompressed = decompress_lzma(&bytes[r.p..], "replay frame stream")?;
+    let text = String::from_utf8_lossy(&decompressed);
     let mut frames = Vec::new();
     let mut malformed = 0;
     for f in text.split(',') {
@@ -232,6 +205,33 @@ pub fn parse_replay(bytes: &[u8]) -> Result<QuaverReplay> {
         frames,
         malformed_frames: malformed,
     })
+}
+
+/// LZMA-"alone" stream (5-byte properties + 8-byte size) with output and dictionary caps,
+/// shared by Quaver `.qr` and osu! `.osr` replays.
+pub(crate) fn decompress_lzma(mut compressed: &[u8], what: &str) -> Result<Vec<u8>> {
+    // Cap LZMA output to 64 MiB to protect against corrupt headers or decompression bombs.
+    struct BoundedVec {
+        buf: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedVec {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.buf.len().saturating_add(data.len()) > self.limit {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "decompressed stream exceeds 64 MiB limit"));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = BoundedVec { buf: Vec::new(), limit: MAX_DECOMPRESSED_BYTES };
+    let options = lzma_rs::decompress::Options { memlimit: Some(MAX_LZMA_DICTIONARY_BYTES), ..Default::default() };
+    lzma_rs::lzma_decompress_with_options(&mut compressed, &mut out, &options)
+        .map_err(|e| Error::Format(format!("LZMA {what}: {e}")))?;
+    Ok(out.buf)
 }
 
 impl QuaverReplay {

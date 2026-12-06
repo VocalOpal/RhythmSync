@@ -28,6 +28,20 @@ pub struct AppState {
 }
 pub(super) type R<T> = Result<T, String>;
 
+/// SQL expression for the game the coach is looking at: the `active_game` setting, else the game
+/// of the most recent play. Coaching never mixes games: hit windows, offsets and map pools differ.
+macro_rules! active_game_sql {
+    () => {
+        "COALESCE((SELECT value FROM settings WHERE key = 'active_game'), (SELECT game FROM plays ORDER BY played_at DESC LIMIT 1), 'quaver')"
+    };
+}
+
+pub(super) const GAMES: &[&str] = &["quaver", "osu_mania"];
+
+pub(super) fn active_game(conn: &rusqlite::Connection) -> String {
+    conn.query_row(concat!("SELECT ", active_game_sql!()), [], |r| r.get(0)).unwrap_or_else(|_| "quaver".to_string())
+}
+
 pub(super) fn e<E: std::fmt::Display>(x: E) -> String {
     x.to_string()
 }
@@ -53,6 +67,19 @@ pub(super) fn allow_backgrounds(app: &tauri::AppHandle, s: &Store) {
 
 pub(super) fn quaver_dir(store: &Store) -> Option<PathBuf> {
     db::get_setting(&store.conn, "quaver_dir").map(PathBuf::from).filter(|p| p.is_dir()).or_else(import::detect_quaver_dir)
+}
+
+/// osu!mania's accuracy grades (F for a failed play).
+pub(super) fn osu_grade(acc: f64, ended_early: bool) -> &'static str {
+    match acc {
+        _ if ended_early => "F",
+        a if a >= 100.0 => "SS",
+        a if a >= 95.0 => "S",
+        a if a >= 90.0 => "A",
+        a if a >= 80.0 => "B",
+        a if a >= 70.0 => "C",
+        _ => "D",
+    }
 }
 
 /// Quaver's grade thresholds (F for a failed/quit play).
