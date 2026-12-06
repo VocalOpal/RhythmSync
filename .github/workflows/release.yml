@@ -56,7 +56,7 @@ jobs:
             1. Download **`RhythmSync___VERSION___x64-setup.exe`** below.
             2. Double-click the installer — no administrator password or extra tools needed.
             3. If Windows shows *"Windows protected your PC"* (normal for unsigned open-source apps), click **More info** → **Run anyway**.
-            4. Open **RhythmSync** — it finds your Steam Quaver folder automatically, then click **Sync Quaver** once to import your plays.
+            4. Open **RhythmSync** — it finds your Steam Quaver folder and osu! (lazer or stable) automatically and imports your plays; new plays sync as soon as the game saves them.
 
             Already installed? Open RhythmSync and click **Update & restart** (or **Settings → Check for updates**).
           releaseDraft: false
